@@ -107,6 +107,23 @@ class FormRuleTest(unittest.TestCase):
                                files="`.kiro/steering/new.md`（新規）")
         self.assertEqual(self.errors(report(conditional), BUDGET), [])
 
+    def test_a_topic_target_with_a_record_type_in_the_proposal_is_told(self):
+        """2026-12-02 の実機の確認（D40）：`make test` の失敗への案の対象の型が、会話からの型になった。
+
+        会話からの型は、のちのノートが同じトピックの名前を使ったときだけ数えられる。同じ出来事なら、記録からの型を
+        対象の型にしたほうが、採用した後の効果を記録から追える。同じ出来事かは決められないので、不一致にはしない。
+        """
+        topic = ("### P1. テストのコマンドを直す\n\n- 対象の型：`topic:テストの頼み方`\n- 形：hook\n"
+                 "- 手がかり：`tool:make test`、`topic:テストの頼み方`\n- 対象のファイル：`.kiro/hooks/check.json`（新規）\n")
+        errors, notices = reportcheck.form_rules(report(topic))
+        self.assertEqual(errors, [])
+        self.assertIn("P1：対象の型は会話からの型 `topic:テストの頼み方` ですが、この案に記録からの型（`tool:make test`）が"
+                      "あります。", notices[0])
+        # 記録からの型を対象の型にしたとき、記録からの型が無いとき、は知らせない
+        for body in (topic.replace("- 対象の型：`topic:テストの頼み方`", "- 対象の型：`tool:make test`"),
+                     topic.replace("`tool:make test`、", "")):
+            self.assertEqual(reportcheck.form_rules(report(body))[1], ["案の形：hook 1 件"])
+
     def test_the_forms_are_counted_for_the_reader(self):
         text = report(proposal("steering", WHY_NOT), proposal("hook", number=2), proposal("Steering", WHY_NOT, number=3),
                       "### P4. 形を書かない案\n\n- 対象の型：`tool:make test`\n")

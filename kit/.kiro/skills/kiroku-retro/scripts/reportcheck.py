@@ -204,6 +204,9 @@ RULE_FILE = re.compile(r"^(~/)?\.kiro/steering/.+\.md$|(^|/)AGENTS\.md$")
 NOT_WORKED = ("読み込まれていない", "渡っていない", "呼ばれていない", "上書きされている", "曖昧", "埋もれている",
               "実行できない", "文章では守れない")
 CANNOT_WRITE = "文章では守れない"
+# 記録から数える型。採用した後の効果を、記録から数えて追える（会話からの型 topic: は、のちのノートのトピックの
+# 名前に頼る）。同じ出来事なら、対象の型にはこちらを書く（2026-12-02 の実機の確認、D40）。
+RECORD_KINDS = ("tool:", "test:", "timeout:", "denied:", "cancelled:")
 
 
 def _blank(value):
@@ -243,6 +246,8 @@ def form_rules(text, budget=None):
     - 対象の型に、既存の決まりがある（観測した型の「対応する既存の決まり」が「なし」でない）案には、
       「効かなかった理由」が要る（手引きの8つの理由のどれか）。「文章では守れない」なら、steering にはしない
       （同：強調しても守られない行は hook に移す）。
+    - 対象の型が会話からの型（topic:）で、同じ案に記録からの型があるときは、知らせる（不一致にはしない）。
+      同じ出来事なら、記録からの型のほうが、採用した後の効果を記録から数えて追える。
     - 常時読み込みの決まりが目安を超えているとき（budget。骨組みを作った時点の控え）、常時読み込みのファイルか、
       新しい steering・AGENTS.md（控えに無いもの。既定で常時読み込みになる）を対象にする案には「削る・移すもの」が要る
       （backpass の予算：足す案は、何を削って払うかを書く）。新しいファイルを条件付きにするなら、そう書けばよい。
@@ -275,6 +280,13 @@ def form_rules(text, budget=None):
             elif CANNOT_WRITE in reason and steering:
                 errors.append("%s：「%s」とした決まりを、steering に書き足しています。hook、テスト、lint などの"
                               "仕組みにしてください。" % (number, CANNOT_WRITE))
+        named = re.findall(r"`([^`]+)`", fields.get("対象の型", ""))
+        recorded = sorted({name for value in fields.values() for name in re.findall(r"`([^`]+)`", value)
+                           if name.startswith(RECORD_KINDS)})
+        if named and named[0].startswith("topic:") and recorded:
+            notices.append("%s：対象の型は会話からの型 `%s` ですが、この案に記録からの型（%s）があります。同じ出来事なら、"
+                           "対象の型には記録からの型を書き、観測した型の対象の型にも同じ型を書きます。採用した後の効果を、"
+                           "記録から数えて追えるためです。" % (number, named[0], "、".join("`%s`" % n for n in recorded)))
         targets = {re.sub(r"^\./", "", p.strip()) for p in re.findall(r"`([^`]+)`", fields.get("対象のファイル", ""))}
         hit = sorted(targets & always)
         new = sorted(p for p in targets - known if RULE_FILE.search(p)) if over else []

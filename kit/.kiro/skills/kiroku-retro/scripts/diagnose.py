@@ -710,16 +710,19 @@ def health_lines(health):
     reasons = "、".join("`%s` %d 件" % (reason, count) for reason, count in tests["reasons"][:2])
     if len(tests["reasons"]) > 2:
         reasons += "、ほか %d 件" % sum(count for _, count in tests["reasons"][2:])
+    # ワークツリーで動いたテストを取り込めたときだけ添える（無いときの文面は、版11のときと同じ）。
+    in_trees = "（うち、ワークツリーで動いたもの %d 件）" % tests["taken_in_worktrees"] \
+        if tests.get("taken_in_worktrees") else ""
     if not tests["configured"]:
         out = ["- テストの結果：テストの記録設定が無いので、取り込んでいません。"]
     elif not total:
         out = ["- テストの結果：テストの記録設定に当たる実行は、この期間にありません。"]
     elif not tests["unknown"]:
-        out = ["- テストの結果：テストの記録設定に当たる実行 %d 件。すべて結果を取り込めました。" % total]
+        out = ["- テストの結果：テストの記録設定に当たる実行 %d 件。すべて結果を取り込めました%s。" % (total, in_trees)]
     else:
-        out = ["- テストの結果：テストの記録設定に当たる実行 %d 件のうち、結果を取り込めたもの %d 件、結果不明 %d 件"
+        out = ["- テストの結果：テストの記録設定に当たる実行 %d 件のうち、結果を取り込めたもの %d 件%s、結果不明 %d 件"
                "（多い理由：%s）。結果不明には、テストの名前に触れただけのコマンドも入ります。" % (
-                   total, tests["taken"], tests["unknown"], reasons)]
+                   total, tests["taken"], in_trees, tests["unknown"], reasons)]
     if tests["blind"]:
         out.append("  - この期間は、テストの結果を1件も取り込めていません。テストの失敗の型と、書き込みの後のテストの数"
                    "（`D5`）は、この期間の根拠になりません。テストを、Kiro を起動したフォルダの外（ワークツリーなど）で"
@@ -732,6 +735,10 @@ def health_lines(health):
                    % (outside["files"], outside["sessions"], trees))
     else:
         out.append("- リポジトリの外のファイルへの書き込み：なし。")
+    trees = health.get("worktrees") or {}
+    if trees.get("files"):   # 記録したワークツリーの書き込みがあるときだけ（無いときの文面は、版11のときと同じ）
+        out.append("- ワークツリーの中の書き込み：%d ファイル（ワークツリー %d 個）。主のフォルダの書き込みと同じく"
+                   "記録しています。" % (trees["files"], trees["worktrees"]))
     return out
 
 

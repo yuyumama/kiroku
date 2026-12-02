@@ -464,8 +464,53 @@ def begin_test(payload, root, cwd, retro_dir, config, session_id=None):
         prior = {}
     starts[key] = {"before": before, "report": entry.get("report"),
                    "count": prior.get("count", 0) + 1, "overlap": overlap, "at": time.time(),
-                   "session": session_id, "tool": payload.get("tool_name")}
+                   "session": session_id, "tool": payload.get("tool_name"),
+                   # ワークツリーごとのレポートの状態。終わりに、どのワークツリーのレポートが書き換わったかで、
+                   # テストが動いた場所を決める（コマンドの書き方や cd の持ち越しに頼らない。worktree-design.md）。
+                   "trees": {name: report_stamp(tree, entry) for name, tree in linked_worktrees(root).items()}}
     save_state(retro_dir, state)
+
+
+def tree_report(root, retro_dir, entry, start):
+    """ワークツリーで動いたテストの結果。(ワークツリー, その絶対パス, 結果, テストのファイル, 注記)。
+
+    実行の前に控えたワークツリーごとのレポートの状態と、今の状態を比べ、書き換わったワークツリーが
+    1つだけなら、そこで動いたとして結果を読む。どのワークツリーも変わっていなければ None を返し、
+    これまでどおり Kiro を起動したフォルダのレポートで判定する。主のフォルダのレポートも変わっていたり、
+    2つ以上のワークツリーで変わっていたりしたら、どの実行の結果か分からないので保留する。
+    実行前の記録にワークツリーの控えが無いとき（この処理を入れる前の版が書いたもの）も None を返す。
+    """
+    if not start or not isinstance(start.get("trees"), dict) or start.get("report") != entry.get("report"):
+        return None
+    trees = linked_worktrees(root)
+    changed = []
+    for name, before in start["trees"].items():
+        tree = trees.get(name)
+        if tree is None:
+            continue   # 実行の間に消えたワークツリー
+        now = report_stamp(tree, entry)
+        if now and now != same_stamp(before):
+            changed.append((name, tree, now, same_stamp(before)))
+    if not changed:
+        return None
+    if len(changed) > 1 or report_stamp(root, entry) != same_stamp(start.get("before")):
+        return None, None, None, {}, "ambiguous_test_run"
+    name, tree, now, before = changed[0]
+    if any(item in before for item in now):
+        return name, tree, None, {}, "report_partly_stale"
+    files = sorted(glob.glob(os.path.join(tree, entry["report"]), recursive=True))
+    try:
+        results, test_files = parse_junit(tree, tree, files)
+    except (ET.ParseError, OSError):
+        return name, tree, None, {}, "report_unreadable"
+    # このワークツリーのレポートは、この実行の結果として読んだ。同じ時に動いているほかの実行の控えを
+    # 今の状態に進め、同じ結果を二重に取り込まないようにする。
+    state = load_state(retro_dir)
+    for active in (state.get("test_starts") or {}).values():
+        if isinstance(active, dict) and isinstance(active.get("trees"), dict) and name in active["trees"]:
+            active["trees"][name] = now
+    save_state(retro_dir, state)
+    return name, tree, results, test_files, None
 
 
 def finish_test(payload, cwd, retro_dir):
@@ -559,26 +604,35 @@ def shell_events(payload, root, cwd, retro_dir, config):
 
     entry, how = commands.test_match(command, config)
     if entry is not None and exit_code != -1:
-        head, dirty, truncated = worktree_state(root, config)
         background = tool_input.get("run_in_background") is True
+        place, location = None, root
         if background:
             # バックグラウンドの実行では、処理が終わる前にこのフックが呼ばれる。終了コードは
             # 起動の成否で、レポートもまだ書かれていない。結果は読まず、未完了として残す。
             results, test_files, note = None, {}, "background_not_finished"
         else:
-            results, test_files, note = read_test_report(root, cwd, retro_dir, entry, start)
-            note_report_seen(root, retro_dir, entry)
+            taken = tree_report(root, retro_dir, entry, start)
+            if taken is not None:
+                place, tree, results, test_files, note = taken
+                location = tree or root
+            else:
+                results, test_files, note = read_test_report(root, cwd, retro_dir, entry, start)
+                note_report_seen(root, retro_dir, entry)
+        # その実行の時点の HEAD と変更中のファイル。ワークツリーで動いたなら、そのワークツリーで読む。
+        head, dirty, truncated = worktree_state(location, config)
         event = {
             "type": "test_run", "command": mask(command), "exit_code": exit_code,
             "head": head, "dirty": dirty, "results": results, "test_files": test_files,
         }
+        if place:
+            event["worktree"] = place
         if how == "text":
             event["matched"] = "text"  # 起動先ではなく文面で一致。実行か言及かは、ここでは決めない
         if background:
             event["background"] = True
         if truncated:
             event["dirty_truncated"] = True
-        vcs = vcs_in_progress(root)
+        vcs = vcs_in_progress(location)   # merge や rebase の最中かは、ワークツリーごと
         if vcs:
             event["vcs"] = vcs
         if note:
@@ -609,38 +663,72 @@ def shell_events(payload, root, cwd, retro_dir, config):
     return []
 
 
-def worktree_of(root, relative):
-    """リポジトリの外のパスが、このリポジトリの別のワークツリーの中なら、そのワークツリー（ルートからの相対パス）。"""
+def linked_worktrees(root):
+    """このリポジトリのほかのワークツリー（Kiro を起動したフォルダを除く）。{ルートからの相対パス: 絶対パス}。
+
+    `git worktree list --porcelain` は、主のワークツリーを最初に出し、形式は git の版をまたいで変わらない
+    （git-scm.com の git-worktree）。消えたワークツリー（prunable）のフォルダは、無いので除く。
+    """
     listed = git(root, "worktree", "list", "--porcelain")
     if not listed:
-        return None
+        return {}
     base = os.path.realpath(root)
-    target = os.path.normcase(os.path.realpath(os.path.join(base, relative)))
-    found = None
+    found = {}
     for line in listed.splitlines():
         if not line.startswith("worktree "):
             continue
         tree = os.path.realpath(line[len("worktree "):])
-        if os.path.normcase(tree) == os.path.normcase(base):
-            continue
-        if (target == os.path.normcase(tree) or target.startswith(os.path.normcase(tree) + os.sep)) \
-                and (found is None or len(tree) > len(found)):
-            found = tree
-    return os.path.relpath(found, base).replace(os.sep, "/") if found else None
+        if os.path.normcase(tree) != os.path.normcase(base) and os.path.isdir(tree):
+            found[os.path.relpath(tree, base).replace(os.sep, "/")] = tree
+    return found
+
+
+def worktree_of(root, relative, trees=None):
+    """パスが、このリポジトリのほかのワークツリーの中なら (そのワークツリー（ルートからの相対パス）, 絶対パス)。"""
+    base = os.path.realpath(root)
+    target = os.path.normcase(os.path.realpath(os.path.join(base, relative)))
+    found = None
+    for name, tree in (linked_worktrees(root) if trees is None else trees).items():
+        inside = target == os.path.normcase(tree) or target.startswith(os.path.normcase(tree) + os.sep)
+        if inside and (found is None or len(tree) > len(found[1])):
+            found = (name, tree)
+    return found
+
+
+def _maybe_in_worktree(root, relative):
+    """リポジトリの中のパスが、ワークツリーの中にあるかもしれないか。
+
+    リンクしたワークツリーのトップには `.git` のファイルがある（git-scm.com の git-worktree）。
+    書き込みのたびに git を呼ばないよう、親のフォルダに `.git` のファイルがあるときだけ確かめる。
+    """
+    parts = relative.split("/")[:-1]
+    for size in range(len(parts), 0, -1):
+        if os.path.isfile(os.path.join(root, *parts[:size], ".git")):
+            return True
+    return False
 
 
 def write_event(root, cwd, path, via, config):
     if not isinstance(path, str) or not path:
         return []
     relative = rel_path(root, path, cwd)
-    if relative == ".." or relative.startswith("../"):
-        # リポジトリの外（ワークツリーなど）への書き込み。中身は記録しないが、黙って捨てずに数える。
-        # 集約の「記録の健康診断」に出す。ワークツリーかどうかは、今の git の状態で、ここで決めて残す。
-        event = {"type": "write_outside", "path": relative, "via": via}
-        tree = worktree_of(root, relative)
-        if tree:
-            event["worktree"] = tree
-        return [event]
+    outside = relative == ".." or relative.startswith("../")
+    place = worktree_of(root, relative) if outside or _maybe_in_worktree(root, relative) else None
+    if place:
+        # このリポジトリのワークツリーの中への書き込み。主のフォルダと同じく記録する（ワークツリーのトップからの
+        # パスと、どのワークツリーか）。中身のハッシュと HEAD も、そのワークツリーで読む。
+        name, tree = place
+        inner = os.path.relpath(os.path.realpath(os.path.join(os.path.realpath(root), relative)),
+                                tree).replace(os.sep, "/")
+        if ignored(inner, config):
+            return []
+        head = git(tree, "rev-parse", "HEAD")
+        return [{"type": "write", "path": inner, "worktree": name, "hash": blob_hashes(tree, [inner])[inner],
+                 "via": via, "head": head.strip() if head else None}]
+    if outside:
+        # このリポジトリのワークツリーでもない、リポジトリの外への書き込み。中身は記録しないが、
+        # 黙って捨てずに数える（集約の「記録の健康診断」に出す）。
+        return [{"type": "write_outside", "path": relative, "via": via}]
     if ignored(relative, config):
         return []
     head = git(root, "rev-parse", "HEAD")

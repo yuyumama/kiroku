@@ -7,7 +7,7 @@ from pathlib import Path
 # git が使えないときに、AGENTS.md を探さないディレクトリ。最初の値で、根拠は薄い。
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv"}
 KIROKU_DATA = ".kiro/kiroku/"
-STEERING_GUIDE_CHARS = 8000  # 常時読み込みの目安。超えたら、足す前に分割や条件付きを検討する
+STEERING_GUIDE_CHARS = 8000  # 常時読み込みの目安の既定値（設定の steering_always_chars）。超えたら、足す前に分割や条件付きを検討する
 
 
 def repo_files(root):
@@ -136,3 +136,92 @@ def steering_weight(root):
     always = {scope: sum(r["chars"] for r in rows if r["scope"] == scope and r["inclusion"] == "always")
               for scope in ("project", "user")}
     return {"files": rows, "always_chars": always, "always_total": sum(always.values())}
+
+
+OWN_SKILL = "kiroku-retro"
+OWN_AGENT_FILES = ("kiroku-retro.json",)
+OWN_HOOK_PREFIX = "kiroku-"
+DESCRIPTION_CHARS = 160   # 集約に出す説明文の長さ。最初の値
+
+
+def _front_matter(text):
+    """先頭の `---` で囲まれた部分の、`名前: 値` の組（1行の値と、`>`・`|` で続く数行の値）。"""
+    if not text.startswith("---"):
+        return {}
+    end = text.find("\n---", 3)
+    if end == -1:
+        return {}
+    found, key = {}, None
+    for line in text[3:end].splitlines():
+        match = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$", line)
+        if match:
+            key, value = match.group(1), match.group(2).strip()
+            found[key] = "" if value in (">", "|", ">-", "|-") else value.strip("'\"")
+        elif key and line.startswith((" ", "\t")):
+            found[key] = (found[key] + " " + line.strip()).strip()
+    return found
+
+
+def _short(text):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= DESCRIPTION_CHARS else text[:DESCRIPTION_CHARS] + "…"
+
+
+def mechanisms(root):
+    """kiroku 以外の skill、エージェント、hook と、その説明文（プロジェクト内とユーザー共通）。
+
+    案を作る前に、型に関わる既存の仕組みを使えないかを見るため（「文章を足す前に、仕組みを使う」）。
+    説明文だけを出し、本文は出さない。中身は、振り返りのエージェントが読み取りツールで開く。
+    読めない定義は、黙って飛ばさず、kind が unread の行にする（hook が動いていないことの手がかりになる）。
+    """
+    import json   # このモジュールの読み込みを軽く保つ
+    home = os.environ.get("KIRO_HOME") or os.path.join(os.path.expanduser("~"), ".kiro")
+    rows = []
+
+    def unread(scope, path, base, prefix, reason):
+        rows.append({"kind": "unread", "scope": scope, "path": prefix + path.relative_to(base).as_posix(),
+                     "name": path.name, "description": reason})
+
+    for scope, base, prefix in (("project", Path(root) / ".kiro", ".kiro/"), ("user", Path(home), "~/.kiro/")):
+        for path in sorted((base / "skills").glob("*/SKILL.md")):
+            if path.parent.name == OWN_SKILL:
+                continue
+            try:
+                meta = _front_matter(path.read_text(encoding="utf-8-sig", errors="replace"))
+            except OSError:
+                unread(scope, path, base, prefix, "ファイルを読めない")
+                continue
+            rows.append({"kind": "skill", "scope": scope, "path": prefix + path.relative_to(base).as_posix(),
+                         "name": meta.get("name") or path.parent.name, "description": _short(meta.get("description"))})
+        for path in sorted((base / "agents").glob("*")):
+            if not path.is_file() or path.name in OWN_AGENT_FILES or path.suffix not in (".json", ".md"):
+                continue
+            try:
+                text = path.read_text(encoding="utf-8-sig", errors="replace")
+                meta = json.loads(text) if path.suffix == ".json" else _front_matter(text)
+            except (OSError, ValueError):
+                unread(scope, path, base, prefix, "ファイルを読めない、または JSON として読めない")
+                continue
+            if not isinstance(meta, dict):
+                unread(scope, path, base, prefix, "定義の形が分からない（JSON のオブジェクトでない）")
+                continue
+            rows.append({"kind": "agent", "scope": scope, "path": prefix + path.relative_to(base).as_posix(),
+                         "name": str(meta.get("name") or path.stem), "description": _short(meta.get("description"))})
+        for path in sorted((base / "hooks").glob("*.json")):
+            try:
+                hooks = json.loads(path.read_text(encoding="utf-8-sig", errors="replace")).get("hooks")
+            except (OSError, ValueError):
+                unread(scope, path, base, prefix, "ファイルを読めない、または JSON として読めない")
+                continue
+            except AttributeError:
+                hooks = None
+            if not isinstance(hooks, list):
+                unread(scope, path, base, prefix, "定義の形が分からない（`hooks` の一覧が無い）")
+                continue
+            for hook in hooks:
+                if not isinstance(hook, dict) or str(hook.get("name") or "").startswith(OWN_HOOK_PREFIX):
+                    continue
+                rows.append({"kind": "hook", "scope": scope, "path": prefix + path.relative_to(base).as_posix(),
+                             "name": str(hook.get("name") or "名前なし"), "trigger": str(hook.get("trigger") or "不明"),
+                             "description": _short(hook.get("description"))})
+    return rows

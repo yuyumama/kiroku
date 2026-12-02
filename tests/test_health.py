@@ -174,7 +174,7 @@ class HealthReportTest(SkeletonBase):
     def test_the_header_says_first_that_no_test_result_was_taken_in(self):
         self.outside_runs()
         path, text = self.new_report()
-        self.assertTrue(text.startswith("<!-- kiroku-report:11 -->"))
+        self.assertTrue(text.startswith(skeleton.MARK))
         header = text.split(skeleton.SUMMARY_HEADING)[0]
         self.assertIn("- 記録の健康診断：テストの結果を1件も取り込めていない（下の「記録の健康診断」）", header)
         order = [text.index(h) for h in ("## ハーネスの診断", "## 記録の健康診断", "## 記録の不足、確認事項")]

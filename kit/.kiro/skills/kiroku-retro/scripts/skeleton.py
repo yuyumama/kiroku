@@ -29,7 +29,11 @@ from pathlib import Path
 #   11：冒頭に「記録の健康診断」の行を、記録の不足の前にその節を足す。失敗の見出しを commands.failure_key に
 #       変え、grep の一致なしなどを失敗に数えない（検証値が変わる）。テストの結果を1件も取り込めていない
 #       期間は、D5 の「書き込みの後のテスト」の数を出さない。D6 で、1回だけのツール失敗とタイムアウトを1行にまとめる
-VERSION = 11
+#   12：案の形の検査を足す（reportcheck.form_rules）。形が steering の案に「仕組みにしない理由」、既存の決まりがある型への
+#       案に「効かなかった理由」、常時読み込みが目安を超えているときに常時読み込みのファイルか新しい steering・
+#       AGENTS.md を対象にする案に「削る・移すもの」を求める。目安を超えているときは、案の節の頭にスクリプトがそう書く
+#       （骨組みを作った時点の控えから）
+VERSION = 12
 SUMMARY_HEADING = "## まとめ"
 PRACTICES_HEADING = "## ベストプラクティス集との照らし合わせ"
 ONE_STEP_HEADING = "## 一歩先の改善案"
@@ -84,6 +88,9 @@ REQUIRED_LINES = ("- 読んだセッション：", "- 読めなかった範囲�
 REQUIRED_SECTIONS = (SUMMARY_HEADING, QUESTION_HEADING, "## 一歩先の改善案", "## 観測した型・継続方針",
                      "## ハーネスへの改善案（プロジェクト内）", "## ハーネスへの改善案（ユーザー共通）", "## 様子見")
 TABLE_HEAD = "| 範囲 | パス | 存在 | 確認の状態 | 役割と読み込みの条件 |"
+# 常時読み込みが目安を超えているとき、案の節の頭にスクリプトが書く行（版12から。budget_line）。
+# 案の節の中身には数えない（その節を空にしても、この行だけで埋まったことにしない）。
+BUDGET_LINE = re.compile(r"^常時読み込みの決まりは \d+ 文字で、目安（\d+ 文字）を超えています。")
 
 
 def blank_fields(text):
@@ -108,7 +115,7 @@ def blank_fields(text):
         for line in lines[lines.index(heading) + 1:]:
             if line.startswith("## "):
                 break
-            if line.strip():
+            if line.strip() and not BUDGET_LINE.match(line):
                 body.append(line)
         if not body:
             found.append(heading[3:])
@@ -213,7 +220,18 @@ def _gap_lines(data, reasons):
     return lines or ["- スクリプトが検出した記録の不足はありません。"]
 
 
-def build(root, data, reasons=None, session=None, version=VERSION, debug=None, practices=None):
+def budget_line(budget):
+    """常時読み込みが目安を超えているときに、案の節の頭に書く行（版12から）。超えていなければ None。"""
+    if not budget or budget.get("total", 0) <= budget.get("guide", 0):
+        return None
+    files = list(budget.get("files") or [])
+    shown = "、".join("`%s`" % path for path in files[:5]) + ("、ほか %d 個" % (len(files) - 5) if len(files) > 5 else "")
+    return ("常時読み込みの決まりは %d 文字で、目安（%d 文字）を超えています。常時読み込みのファイル（%s）や、"
+            "新しい steering・AGENTS.md を対象にする案には、「削る・移すもの」を書きます。" % (
+                budget["total"], budget["guide"], shown))
+
+
+def build(root, data, reasons=None, session=None, version=VERSION, debug=None, practices=None, budget=None):
     """集約から、レポートの骨組みを作る。同じ集約からは、いつも同じ文面になる。
 
     practices は、ベストプラクティス集との照らし合わせの控え（practices.snapshot）。版7から、渡したときだけ
@@ -221,6 +239,9 @@ def build(root, data, reasons=None, session=None, version=VERSION, debug=None, p
 
     debug は、/kiroku-retro --debug のときに骨組みを作った時点で控えた値（debug.facts）。
     渡したときだけ、末尾の検証値の前に「kiroku の不具合の候補（デバッグ）」の節を足す（版5から）。
+
+    budget は、常時読み込みの決まりの控え（{"files", "total", "guide"}。版12から）。目安を超えているとき、
+    案の節の頭に、そう書く。集やファイルを更新しても、以前のレポートの行が変わらないよう、控えから書く。
 
     session は、振り返りをしているセッション。「確認済み」の照合に使うので、骨組みに控える。
     version は形式の版。以前の版のレポートを検査するとき、その版の骨組みを作り直すのに使う
@@ -258,6 +279,7 @@ def build(root, data, reasons=None, session=None, version=VERSION, debug=None, p
     ] + rows
     if own:
         table += ["", OWN_COUNT + "%d 個）は、表から除いています。" % own]
+    paid = budget_line(budget) if version >= 12 else None   # 版12から
     body = [
         "",
         "## 観測した型・継続方針",
@@ -266,11 +288,15 @@ def build(root, data, reasons=None, session=None, version=VERSION, debug=None, p
         "",
         "## ハーネスへの改善案（プロジェクト内）",
         "",
-        slot("案ごとに `### P1. …` の見出しで書く。既存のファイルを変える案には、そのファイルの引用を付ける。無ければ「なし」"),
+    ] + ([paid, ""] if paid else []) + [
+        slot("案ごとに `### P1. …` の見出しで書く。既存のファイルを変える案には、そのファイルの引用を付ける。%s無ければ「なし」"
+             % ("形が steering なら「仕組みにしない理由」を、既存の決まりがある型には「効かなかった理由」を書く。"
+                if version >= 12 else "")),
         "",
         "## ハーネスへの改善案（ユーザー共通）",
         "",
-        slot("無ければ「なし」"),
+        slot("%s無ければ「なし」" % ("形が steering なら「仕組みにしない理由」を、既存の決まりがある型には「効かなかった理由」を書く。"
+                                 if version >= 12 else "")),
         "",
         "## 引き継がなかった案",
         "",
@@ -315,11 +341,14 @@ def build(root, data, reasons=None, session=None, version=VERSION, debug=None, p
         "",
         ONE_STEP_HEADING,
         "",
+    ] + ([paid, ""] if paid else []) + [
         slot("書かない設定（one_step_max が 0）なので「なし」" if limit == 0 else
              "観測した型・診断値より一段上の案を、%s。`### P1. …` の見出しで書き、番号は下の改善案と通しにする。"
-             "観点・段・手がかり%s・確かめ方を書く。無ければ「なし」" % (
+             "観点・段・手がかり%s・確かめ方を書く。%s無ければ「なし」" % (
                  _how_many(limit), "（集約の型、診断値、比べたハーネスの表のファイル。ファイルなら、その引用も）"
-                 if version >= 6 else "")),
+                 if version >= 6 else "",
+                 "形が steering なら「仕組みにしない理由」を、既存の決まりがある型には「効かなかった理由」を書く。"
+                 if version >= 12 else "")),
     ]
     diagnostics = [
         "",

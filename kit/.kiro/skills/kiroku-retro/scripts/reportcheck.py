@@ -3,7 +3,8 @@ import json
 import re
 
 import diagnose
-from ledger import HEADING, TARGET
+import skeleton
+from ledger import HEADING, TARGET, form_of
 
 
 def facts(data):
@@ -71,7 +72,8 @@ def one_step(text, expected, limit, paths=None, targets=()):
     for line in lines[lines.index(ONE_STEP_HEADING) + 1:]:
         if line.startswith('## '):
             break
-        section.append(line)
+        if not skeleton.BUDGET_LINE.match(line):   # スクリプトが書いた目安の行（版12から）は、案に数えない
+            section.append(line)
     content = [line.strip() for line in section if line.strip()]
     if content in ([], ['なし'], ['なし。']):
         return []
@@ -188,3 +190,102 @@ def validate(text, expected, numbers=True, extra=()):
             errors.append('案の番号 %s が %d 回使われています。プロジェクト内とユーザー共通を通して、'
                           'P1 からの通し番号にしてください：%s' % (number, len(names), '／'.join(names)))
     return errors
+
+
+# 版12から：案を「決まりの文章を足す」だけにしないための形の検査。文章の意味と、案の妥当性は判定しない。
+PROPOSAL_SECTIONS = ("## 一歩先の改善案", "## ハーネスへの改善案（プロジェクト内）", "## ハーネスへの改善案（ユーザー共通）")
+OBSERVED_SECTION = "## 観測した型・継続方針"
+ANY_FIELD = re.compile(r"^\s*[-*]\s*([^：:`]{1,20})[：:]\s*(.*)$")
+TYPE_HEADING = re.compile(r"^###\s+\d+[.．]")
+# 新しく作ると、既定で常時読み込みになる決まりのファイル（表示の形のパス）。steering は inclusion の既定が always、
+# AGENTS.md は条件を指定できない（references/harness-guide.md の「steering の案」）。
+RULE_FILE = re.compile(r"^(~/)?\.kiro/steering/.+\.md$|(^|/)AGENTS\.md$")
+# 既存の決まりが効かなかった理由（references/harness-guide.md の「既存の決まりが効かなかった理由を切り分ける」）
+NOT_WORKED = ("読み込まれていない", "渡っていない", "呼ばれていない", "上書きされている", "曖昧", "埋もれている",
+              "実行できない", "文章では守れない")
+CANNOT_WRITE = "文章では守れない"
+
+
+def _blank(value):
+    """欄の値が空か「なし」か。"""
+    value = (value or "").strip()
+    return not value or value.startswith(("なし", "無し"))
+
+
+def _sections(text, headings, heading_re):
+    """指定した節の中の、見出しごとの欄（名前 → 値。同じ名前は最初のもの）。"""
+    rows, current, inside = [], None, False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            inside, current = line.strip() in headings, None
+            continue
+        if not inside:
+            continue
+        match = heading_re.match(line)
+        if match:
+            current = {"number": match.group(1) if match.groups() else line.strip(), "fields": {}}
+            rows.append(current)
+        elif line.startswith("#"):
+            current = None
+        elif current is not None:
+            field = ANY_FIELD.match(line)
+            if field:
+                current["fields"].setdefault(field.group(1).strip(), field.group(2).strip())
+    return rows
+
+
+def form_rules(text, budget=None):
+    """案の形の検査（版12から）。(不一致, 知らせ) を返す。
+
+    - 形が steering の案には「仕組みにしない理由」が要る。hook、テスト、lint、skill にしない理由を書かせ、
+      決まりの文章を足すだけの案を、仕組みにできないかを考えた後にだけ出させる（Claude Code の
+      ベストプラクティス：「If something has to happen every time, make it a hook」）。
+    - 対象の型に、既存の決まりがある（観測した型の「対応する既存の決まり」が「なし」でない）案には、
+      「効かなかった理由」が要る（手引きの8つの理由のどれか）。「文章では守れない」なら、steering にはしない
+      （同：強調しても守られない行は hook に移す）。
+    - 常時読み込みの決まりが目安を超えているとき（budget。骨組みを作った時点の控え）、常時読み込みのファイルか、
+      新しい steering・AGENTS.md（控えに無いもの。既定で常時読み込みになる）を対象にする案には「削る・移すもの」が要る
+      （backpass の予算：足す案は、何を削って払うかを書く）。新しいファイルを条件付きにするなら、そう書けばよい。
+    """
+    errors, notices = [], []
+    observed = {}
+    for row in _sections(text, (OBSERVED_SECTION,), TYPE_HEADING):
+        for name in re.findall(r"`([^`]+)`", row["fields"].get("対象の型", "")):
+            observed.setdefault(name, row["fields"].get("対応する既存の決まり"))
+    over = bool(budget) and budget.get("total", 0) > budget.get("guide", 0)
+    always = set(budget.get("files") or []) if over else set()
+    known = always | set(budget.get("other") or []) if over else set()
+    forms = {}
+    for row in _sections(text, PROPOSAL_SECTIONS, HEADING):
+        fields, number = row["fields"], row["number"]
+        form = form_of(fields.get("形"))
+        forms[form or "記載なし"] = forms.get(form or "記載なし", 0) + 1
+        steering = "steering" in form
+        if steering and _blank(fields.get("仕組みにしない理由")):
+            errors.append("%s：形が steering の案には、「- 仕組みにしない理由：」を書いてください。hook、テスト、lint、"
+                          "skill にしない理由です。「不要になる条件」に今すぐ作れる仕組みを書いたなら、その仕組みを案にします。"
+                          % number)
+        existing = [name for name in re.findall(r"`([^`]+)`", fields.get("対象の型", ""))
+                    if name in observed and not _blank(observed[name])]
+        if existing:
+            reason = fields.get("効かなかった理由", "")
+            if not any(label in reason for label in NOT_WORKED):
+                errors.append("%s：対象の型 `%s` には、既存の決まりがあります。足す前に、「- 効かなかった理由：」を、"
+                              "手引きの理由（%s）のどれかで書いてください。" % (number, existing[0], "、".join(NOT_WORKED)))
+            elif CANNOT_WRITE in reason and steering:
+                errors.append("%s：「%s」とした決まりを、steering に書き足しています。hook、テスト、lint などの"
+                              "仕組みにしてください。" % (number, CANNOT_WRITE))
+        targets = {re.sub(r"^\./", "", p.strip()) for p in re.findall(r"`([^`]+)`", fields.get("対象のファイル", ""))}
+        hit = sorted(targets & always)
+        new = sorted(p for p in targets - known if RULE_FILE.search(p)) if over else []
+        if (hit or new) and _blank(fields.get("削る・移すもの")):
+            what = ["常時読み込みのファイル（%s）" % "、".join("`%s`" % p for p in hit)] if hit else []
+            what += ["新しい steering か AGENTS.md（%s）" % "、".join("`%s`" % p for p in new)] if new else []
+            errors.append("%s：常時読み込みの決まりは %d 文字で、目安（%d 文字）を超えています。%sを対象にする案には、"
+                          "「- 削る・移すもの：」に、削るものか、条件付きの読み込みや skill に移すものを書いてください。"
+                          "新しいファイルを条件付きで読み込む（fileMatch、auto、manual）なら、そう書きます。" % (
+                              number, budget["total"], budget["guide"], "や".join(what)))
+    if forms:
+        notices.append("案の形：%s" % "、".join("%s %d 件" % item for item in sorted(
+            forms.items(), key=lambda item: (-item[1], item[0]))))
+    return errors, notices

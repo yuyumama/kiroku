@@ -400,11 +400,12 @@ def check_p3(facts, done):
 
 def check_g3(facts, done):
     total = facts.steering.get("always_total") or 0
-    if total <= harness.STEERING_GUIDE_CHARS:
-        return NOT_APPLICABLE, "常時読み込みの合計 %d 文字（目安 %d 文字以下）" % (total, harness.STEERING_GUIDE_CHARS), []
+    guide = facts.steering.get("guide") or harness.STEERING_GUIDE_CHARS   # 設定の steering_always_chars
+    if total <= guide:
+        return NOT_APPLICABLE, "常時読み込みの合計 %d 文字（目安 %d 文字以下）" % (total, guide), []
     conditional = [row["display"] for row in facts.steering.get("files") or []
                    if row.get("inclusion") in ("fileMatch", "auto", "manual")]
-    signals = ["常時読み込みの合計 %d 文字（目安 %d 文字）" % (total, harness.STEERING_GUIDE_CHARS)]
+    signals = ["常時読み込みの合計 %d 文字（目安 %d 文字）" % (total, guide)]
     if conditional:
         return MET, "条件付きの steering：%s" % _names(conditional), signals
     return UNMET, "条件付き（fileMatch、auto、manual）の steering が無い", signals

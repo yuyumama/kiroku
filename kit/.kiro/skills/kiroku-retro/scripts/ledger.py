@@ -28,9 +28,15 @@ HEADING = re.compile(r"^###\s+(P\d+)[.．:：]?\s*(.*)$")
 TARGET = re.compile(r"対象の型[：:]\s*`([^`]+)`")
 FILES = re.compile(r"対象のファイル[：:]\s*(.*)$")
 LENS = re.compile(r"^\s*[-*]\s*観点[：:]\s*(.*)$")   # 一歩先の改善案の観点（V1〜V8）
+FORM = re.compile(r"^\s*[-*]\s*形[：:]\s*(.*)$")   # 案の形（hook、steering など）。最初の形だけを使う
 REPORT_NAME = re.compile(r"(\d{4}-\d\d-\d\d-\d{4})(\d\d)?(?:-\d+)?$")
 TARGET_KINDS = ("topic", "tool", "denied", "cancelled", "timeout", "test", "practice", "approval")
 YOUNG_DAYS = 3  # これより日が浅いうちは、効果を判定しない
+
+
+def form_of(value):
+    """「形」の欄の、最初の形（`steering。理由…` の steering）。小文字にそろえる。台帳と、案の形の検査で使う。"""
+    return re.split(r"[。、,，（(／/ ]", (value or "").strip(), maxsplit=1)[0].strip().lower()
 
 
 def data_dir(root):
@@ -128,7 +134,7 @@ def proposals(root):
             if heading:
                 current = {"id": "%s#%s" % (name[:-3], heading.group(1)), "report": name[:-3],
                            "number": heading.group(1), "title": heading.group(2).strip(), "target": None,
-                           "files": [], "lenses": []}
+                           "files": [], "lenses": [], "form": None}
                 found.append(current)
             elif line.startswith("#"):
                 current = None
@@ -136,6 +142,9 @@ def proposals(root):
                 target = TARGET.search(line)
                 if target and current["target"] is None:
                     current["target"] = target.group(1).strip()
+                form = FORM.match(line)
+                if form and current["form"] is None:
+                    current["form"] = form_of(form.group(1)) or None
                 lens = LENS.match(line)
                 if lens and not current["lenses"]:
                     current["lenses"] = sorted(set(re.findall(r"V[1-8]", lens.group(1))))

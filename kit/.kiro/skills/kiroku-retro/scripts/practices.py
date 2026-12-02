@@ -212,7 +212,10 @@ class Facts:
         if regressions:
             out.append("回帰候補 %d 件" % regressions)
         written = self.sensors.get("after_writes")
-        if written and written.get("turns") and written.get("tested", 0) < written["turns"]:
+        # テストの結果を1件も取り込めていない期間は、書き込みの後のテストの数を兆しにしない
+        # （0件は、確かめていないことではなく、記録の欠けによる。記録の健康診断）。
+        blind = ((self.data.get("health") or {}).get("tests") or {}).get("blind")
+        if written and written.get("turns") and written.get("tested", 0) < written["turns"] and not blind:
             out.append("書き込みのあったターン %d 件のうち、最後の書き込みの後にテストを実行したもの %d 件"
                        % (written["turns"], written["tested"]))
         return out

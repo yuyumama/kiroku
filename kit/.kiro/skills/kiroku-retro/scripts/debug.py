@@ -158,6 +158,9 @@ def lines(found):
         out.append("- この振り返りで失敗したシェル実行（kiroku のスクリプトの失敗と、権限の規則による拒否）：%d 件"
                    % len(failures))
         out += ["  - index %d `%s`：%s" % (row["index"], row["command"], row["result"]) for row in failures]
+    if found.get("health"):   # 版11から。控えに無い以前のレポートには、この行は無い
+        out.append("- 記録の健康診断の欠け：%s。kiroku の不具合か、設定や作業のしかた（ワークツリーなど）による"
+                   "可能性があります（上の「記録の健康診断」）。" % "。".join(found["health"]))
     errors = found["errors"]
     if errors["lines"]:
         kinds = "、".join("%s %d 件" % item for item in errors["types"].items()) or "例外の種類は読めない"

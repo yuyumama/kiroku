@@ -26,7 +26,10 @@ from pathlib import Path
 #   8：承認の繰り返しの候補（approval:<見出し>）を、対象の型に足す（検証値が変わる）
 #   9：approval:・practice: を書いた案に、対象の型の行を求める（骨組みの文面は版8と同じ）
 #   10：冒頭に「まとめ」の欄を足す。専門家ではない利用者が、最初の数行で要点と決めることを読めるようにする
-VERSION = 10
+#   11：冒頭に「記録の健康診断」の行を、記録の不足の前にその節を足す。失敗の見出しを commands.failure_key に
+#       変え、grep の一致なしなどを失敗に数えない（検証値が変わる）。テストの結果を1件も取り込めていない
+#       期間は、D5 の「書き込みの後のテスト」の数を出さない。D6 で、1回だけのツール失敗とタイムアウトを1行にまとめる
+VERSION = 11
 SUMMARY_HEADING = "## まとめ"
 PRACTICES_HEADING = "## ベストプラクティス集との照らし合わせ"
 ONE_STEP_HEADING = "## 一歩先の改善案"
@@ -229,12 +232,17 @@ def build(root, data, reasons=None, session=None, version=VERSION, debug=None, p
     plan, cover = data["reading_plan"], data["coverage"]
     rows, own = _harness_rows(root, data)
     day = (data["until"] or "")[:10] or "期間の終わりなし"
+    # 版11から、記録の健康診断。版10までの骨組みには無い（data も as_version で health を無しにしてある）。
+    health = data.get("health") if version >= 11 else None
+    if health is not None:
+        import diagnose   # ledger → skeleton の読み込みの順に関わらないよう、ここで読む
     header = ["<!-- kiroku-report:%d -->" % version] + (["<!-- kiroku-session:%s -->" % session] if session else []) + [
         "# 振り返り %s" % day,
         "",
         "- 対象期間：%s 〜 %s（UTC）" % (_moment(data["since"], "最初"), _moment(data["until"], "現在")),
         "- イベント数、セッション数：%d 件、%d セッション（フックの記録あり %d、ログのみ %d）" % (
             data["event_count"], cover["sessions"], cover["recorded"], cover["log_only"]),
+    ] + ([diagnose.health_summary(health)] if health is not None else []) + [
         "- 未読のセッション：%d 件" % (len(plan["read"]) + plan["rest"]),
         "- 読んだセッション：%s" % slot("N 件（うち今回ノートを書いたもの M 件）"),
         "- 読めなかった範囲（未確認）：%s" % slot("無ければ「なし」。下の表に「%s」があるときは、ここにも書く" % UNREAD_STATE),
@@ -279,7 +287,9 @@ def build(root, data, reasons=None, session=None, version=VERSION, debug=None, p
         "",
         slot("無ければ「なし」"),
     ]
-    tail = [
+    checked = ["", diagnose.HEALTH_HEADING, "", diagnose.HEALTH_INTRO, ""] + diagnose.health_lines(health) \
+        if health is not None else []
+    tail = checked + [
         "",
         "## 記録の不足、確認事項",
         "",
@@ -317,7 +327,7 @@ def build(root, data, reasons=None, session=None, version=VERSION, debug=None, p
         "",
         "次は、スクリプトがファイルと記録から決めた値です。一歩先の改善案の手がかりに使います。",
         "",
-    ] + diagnose.lines(data["diagnostics"], data["burden"], diagnose.REPORT_CAP)
+    ] + diagnose.lines(data["diagnostics"], data["burden"], diagnose.REPORT_CAP, health=health, fold=version >= 11)
     if version < 5:
         return "\n".join(header + one_step + body + table + diagnostics + tail)
     asked = data.get("question_max", QUESTION_DEFAULT)

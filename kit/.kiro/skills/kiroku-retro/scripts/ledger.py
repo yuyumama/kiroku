@@ -90,6 +90,21 @@ def current_keys(root, report):
         return False
 
 
+def report_version(root, report):
+    """レポートの骨組みの版（目印の数字）。レポートが読めない、目印が無いときは 0。
+
+    版11から、失敗の対象の型（tool:… など）の見出しの作り方が変わった（commands.failure_key）。
+    版10までのレポートの対象の型は、そのころの見出し（commands.key）で数える。
+    """
+    if not report:
+        return 0
+    try:
+        with open(os.path.join(data_dir(root), "reports", report + ".md"), encoding="utf-8") as handle:
+            return skeleton.version(handle.read())
+    except OSError:
+        return 0
+
+
 def proposals(root):
     """レポートから案を読む。新しいレポートが先。"""
     directory = os.path.join(data_dir(root), "reports")

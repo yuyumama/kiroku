@@ -326,6 +326,9 @@ class ApprovalReportTest(test_skeleton.SkeletonBase):
 
     def test_a_proposal_with_an_approval_clue_needs_its_target_line(self):
         """D33（2026-11-25 の実機の確認）：手がかりに approval: を書いたのに、対象の型の行が無く、台帳が追えなかった。"""
+        # 最後に、今の版の骨組みの目印だけを版8に書き換えて検査する。版11から、1回だけのツール失敗は D6 で
+        # 1行にまとめるので、版8の骨組みの行と比べられるよう、失敗を2回にしておく。
+        self.shell("make test", 2)
         path, text = self.new_report()
         one_step = ("### P1. テストの実行を、承認なしで通す\n\n- 観点：V5\n- 段：1→2\n"
                     "- 手がかり：`approval:git diff`\n- 確かめ方：次の振り返りで `approval:git diff` が0回になる")

@@ -36,6 +36,7 @@
 import argparse
 import collections
 import datetime
+import functools
 import hashlib
 import json
 import os
@@ -570,9 +571,94 @@ def after_writes(events):
     return {"turns": len(state), "tested": sum(1 for tested in state.values() if tested)}
 
 
+@functools.lru_cache(maxsize=8192)   # 同じコマンドの文字列は、案ごと・記録ごとに何度も見出しにする
 def command_key(command):
-    """作業場所の指定、リダイレクト、パイプ以降を除いた実コマンド。解釈できなければ先頭の3語。"""
+    """版10までの失敗の見出し。作業場所の指定、リダイレクト、パイプ以降を除いた実コマンド。解釈できなければ先頭の3語。
+
+    版10までのレポートの検査（as_version）と、その対象の型の追跡に使う。
+    """
     return commands.key(mask(command or ""))
+
+
+@functools.lru_cache(maxsize=8192)
+def failure_key(command):
+    """版11からの失敗の見出し（commands.failure_key）。前置き、作業場所の指定、代入の値を除く。"""
+    return commands.failure_key(mask(command or ""))
+
+
+def no_match(event):
+    """grep の一致なしなど、終了コードが失敗を表さないシェル実行か（版11から、失敗に数えない）。"""
+    return event.get("type") == "tool_failure" and _no_match(event.get("command"), event.get("exit_code"))
+
+
+@functools.lru_cache(maxsize=8192)
+def _no_match(command, exit_code):
+    return commands.no_match(command, exit_code)
+
+
+def group_tools(events, keyed, skip=None):
+    """シェル実行の失敗・取り消し・タイムアウト・拒否を、種類と見出しでまとめる。"""
+    grouped = {}
+    for event in events:
+        if event.get("type") not in [name for name, _, _ in TOOL_KINDS] or (skip and skip(event)):
+            continue
+        name = keyed(event.get("command"))
+        entry = grouped.setdefault((event["type"], name), {
+            "type": event["type"], "command_key": name, "count": 0, "sessions": set(), "exit_codes": set()})
+        entry["count"] += 1
+        entry["sessions"].add(event.get("session_id"))
+        if event.get("exit_code") is not None:
+            entry["exit_codes"].add(event["exit_code"])
+        entry.update(last_ts=event["ts"], last_session=event.get("session_id"),
+                     last_command=event.get("command"),
+                     last_output_tail=(event.get("output_tail") or "")[-400:])
+    return grouped
+
+
+def group_unrecorded(calls, keyed):
+    """セッションログから拾った、止められた・中断された呼び出しを、種類と見出しでまとめる。"""
+    grouped = {}
+    for call in calls:
+        name = keyed(call["command"])
+        entry = grouped.setdefault((call["kind"], name), {
+            "kind": call["kind"], "command_key": name, "count": 0, "sessions": set(), "hooks": []})
+        entry["count"] += 1
+        entry["sessions"].add(call["session_id"])
+        entry["hooks"] += [hook for hook in call["hooks"] if hook not in entry["hooks"]]
+        if entry.get("last_ts") is None or call["ts"] >= entry["last_ts"]:
+            entry.update(last_ts=call["ts"], last_session=call["session_id"], last_command=call["command"])
+    return grouped
+
+
+def recording_health(events, test_gaps, configured):
+    """記録の健康診断。記録から、記録が欠けているところを数える（版11から）。
+
+    tests：テストの記録設定に当たる実行のうち、結果を取り込めたものと、結果不明のもの。
+      取り込めたものが0件で、結果不明が1件以上あれば blind（この期間のテストの記録は使えない）。
+      しきい値は置かない（0件かどうかだけで決める）。
+    outside：リポジトリの外（ワークツリーなど）への書き込み。kiroku は中身を記録しない。
+      同じファイルへの書き込みは1つに数える。ワークツリーかどうかは、記録したときに決めた値を使う。
+    同じ記録からは、いつも同じ結果になる（骨組みの行の照合に使うため）。
+    """
+    taken = sum(1 for e in events if e.get("type") == "test_run" and e.get("results") is not None)
+    reasons = collections.Counter(str(g["reason"]) for g in test_gaps)
+    written = {}
+    for event in events:
+        if event.get("type") == "write_outside" and isinstance(event.get("path"), str):
+            written.setdefault(event["path"], {"sessions": set(), "worktree": None})
+            written[event["path"]]["sessions"].add(event.get("session_id"))
+            written[event["path"]]["worktree"] = written[event["path"]]["worktree"] or event.get("worktree")
+    trees = {row["worktree"] for row in written.values() if row["worktree"]}
+    return {
+        "tests": {"configured": configured, "taken": taken, "unknown": len(test_gaps),
+                  "reasons": [[reason, count] for reason, count in
+                              sorted(reasons.items(), key=lambda item: (-item[1], item[0]))],
+                  "blind": bool(configured and test_gaps and not taken)},
+        "outside": {"files": len(written),
+                    "sessions": len(set().union(*(row["sessions"] for row in written.values()))) if written else 0,
+                    "worktree_files": sum(1 for row in written.values() if row["worktree"]),
+                    "worktrees": len(trees)},
+    }
 
 
 def period_key(moment, by):
@@ -616,6 +702,13 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
     approval_answers, approval_logs, approval_hashes, approval_pairing = approvals.collect(
         root, approval_sessions, load_config(root))
 
+    versions = {}
+
+    def report_version(report):
+        if report not in versions:
+            versions[report] = ledger.report_version(root, report)
+        return versions[report]
+
     def occurrences(target, report=None):
         """台帳の「対象の型」から、発生時刻の一覧を返す。数えられない型は None。
 
@@ -628,6 +721,13 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         if kind in ("tool", "denied", "cancelled", "timeout"):
             wanted = {short: name for name, short, _ in TOOL_KINDS}[kind]
             matching = [e for e in all_events if e.get("type") == wanted]
+            if report_version(report) >= 11:
+                # 版11からの見出し。失敗でない終了（grep の一致なしなど）は数えない。
+                styled = [e for e in matching if failure_key(e.get("command")) == name]
+                if styled or not any(command_key(e.get("command")) == name for e in matching):
+                    return [e["_time"] for e in styled if not no_match(e)]
+                # 版10までの見出しのまま引き継いだ案（利用者が引き継ぐと答えた案）。そのころの数え方で数える。
+                return [e["_time"] for e in matching if command_key(e.get("command")) == name]
             exact = [e['_time'] for e in matching if command_key(e.get('command')) == name]
             if ledger.current_keys(root, report):
                 return exact
@@ -678,21 +778,34 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
 
     starts = [e["_time"] for e in all_events[:1]] + [f["_time"] for f in findings if f["_time"]] \
         + ([min(a["ts"] for a in approval_answers)] if approval_answers else [])   # 承認はログから読む
+
+    def renamed(target, report):
+        """版10までの見出しで書かれた対象の型が、今の見出しでは何になるか（表示だけに使う）。"""
+        kind, _, name = (target or "").partition(":")
+        if kind not in ("tool", "denied", "cancelled", "timeout") or report_version(report) >= 11:
+            return []
+        wanted = {short: name for name, short, _ in TOOL_KINDS}[kind]
+        now = sorted({failure_key(e.get("command")) for e in all_events
+                      if e.get("type") == wanted and command_key(e.get("command")) == name and not no_match(e)})
+        return [] if now == [name] else ["%s:%s" % (kind, key) for key in now]
+
     adopted, rejected = ledger.tracking(root, occurrences, min(starts) if starts else None,
                                         datetime.datetime.now(datetime.timezone.utc), exposure)
+    for row in adopted + rejected:
+        row["now"] = renamed(row.get("target"), str(row.get("id") or "").partition("#")[0])
     pending = []
     for proposal in ledger.pending(root, before_report):
         times = occurrences(proposal["target"], proposal["report"]) if proposal["target"] else None
         recent = None if times is None else sum(
             1 for t in times if (since is None or t >= since) and (until is None or t < until))
-        pending.append(dict(proposal, recent=recent))
+        pending.append(dict(proposal, recent=recent, now=renamed(proposal["target"], proposal["report"])))
 
     events = [e for e in events if inside(e)]
     failures = [f for f in failures if inside(f)]
 
     periods = collections.OrderedDict()
     columns = ("sessions", "test_runs", RED, REGRESSION, MERGE, OTHER, "tool_failures", "cancelled",
-               "timeouts", "denied", "writes", "prompts")
+               "timeouts", "denied", "writes", "prompts", "no_match")
     last_writes, turns = {}, collections.Counter()
 
     def bucket(moment):
@@ -709,7 +822,10 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
             row["prompts"] += 1
             turns[event.get("session_id")] += 1
         elif kind == "tool_failure":
-            row["tool_failures"] += 1
+            if no_match(event):
+                row["no_match"] += 1   # grep の一致なしなど。失敗には数えない（版11から）
+            else:
+                row["tool_failures"] += 1
         elif kind == "tool_cancelled":
             row["cancelled"] += 1
         elif kind == "tool_timeout":
@@ -739,20 +855,10 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         entry.update(last_ts=failure["ts"], last_session=failure["session_id"],
                      command=failure["command"])
 
-    grouped_tools = {}
-    for event in events:
-        if event.get("type") not in [name for name, _, _ in TOOL_KINDS]:
-            continue
-        entry = grouped_tools.setdefault((event["type"], command_key(event.get("command"))), {
-            "type": event["type"], "command_key": command_key(event.get("command")),
-            "count": 0, "sessions": set(), "exit_codes": set()})
-        entry["count"] += 1
-        entry["sessions"].add(event.get("session_id"))
-        if event.get("exit_code") is not None:
-            entry["exit_codes"].add(event["exit_code"])
-        entry.update(last_ts=event["ts"], last_session=event.get("session_id"),
-                     last_command=event.get("command"),
-                     last_output_tail=(event.get("output_tail") or "")[-400:])
+    # 版11からの見出しで、失敗でない終了（grep の一致なしなど）を除いてまとめる。
+    # 版10までのレポートの検査には、そのころの見出しで、除かずにまとめたもの（_v10）を使う（as_version）。
+    grouped_tools = group_tools(events, failure_key, skip=no_match)
+    grouped_tools_v10 = group_tools(events, command_key)
 
     def finish(entries):
         rows = []
@@ -764,7 +870,6 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         return sorted(rows, key=lambda r: (-r["count"], r.get("test_id") or r.get("command_key")))
 
     session_rows = prompts.sessions(root, events, since, until)
-    grouped_unrecorded = {}
     # 発話が期間の外でも、呼び出しが期間内なら拾う。対象は、このリポジトリのセッションすべて。
     known = [s["session_id"] for s in session_rows]
     known += [s for s in {e.get("session_id") for e in all_events if e.get("session_id")} if s not in known]
@@ -773,15 +878,8 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
     writes = [e for e in events if e.get("type") == "write"]
     candidates, excluded = fix_candidates(repo, writes, prompts.shell_calls(
         root, known, min(e["_time"] for e in writes)) if writes else [])
-    for call in calls:
-        entry = grouped_unrecorded.setdefault((call["kind"], command_key(call["command"])), {
-            "kind": call["kind"], "command_key": command_key(call["command"]),
-            "count": 0, "sessions": set(), "hooks": []})
-        entry["count"] += 1
-        entry["sessions"].add(call["session_id"])
-        entry["hooks"] += [name for name in call["hooks"] if name not in entry["hooks"]]
-        if entry.get("last_ts") is None or call["ts"] >= entry["last_ts"]:
-            entry.update(last_ts=call["ts"], last_session=call["session_id"], last_command=call["command"])
+    grouped_unrecorded = group_unrecorded(calls, failure_key)
+    grouped_unrecorded_v10 = group_unrecorded(calls, command_key)   # 版10までのレポートの骨組みの行に使う
     first = all_events[0]["_time"] if all_events else None
     log_only = [s for s in session_rows if not s["recorded"]]
     before = sum(1 for s in log_only if first and s["last_activity"]
@@ -795,6 +893,11 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
     diagnostics = diagnose.diagnose(root, load_config(root), prompts.hook_triggers(root))
     if diagnostics["sensors"]["test_configs"]:
         diagnostics["sensors"]["after_writes"] = after_writes(events)
+    test_gaps = [{"session_id": e.get("session_id"), "ts": e["ts"],
+                  "command": e.get("command"), "reason": e.get("note") or 'unknown',
+                  "matched": e.get("matched") or 'invocation',
+                  "background": bool(e.get("background"))}
+                 for e in events if e.get("type") == "test_run" and e.get("results") is None]
     result = {
         "since": since.isoformat() if since else None,
         "until": until.isoformat() if until else None,
@@ -802,6 +905,9 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         "periods": periods,
         "test_failures": finish(grouped_tests.values()),
         "tool_failures": finish(grouped_tools.values()),
+        "tool_failures_v10": finish(grouped_tools_v10.values()),   # 版10までのレポートの検査だけに使う（as_version）
+        "no_match_exits": sum(row["no_match"] for row in periods.values()),
+        "health": recording_health(events, test_gaps, len(load_config(root)["tests"])),
         "coverage": coverage,
         "recording_gaps": [{"session_id": e.get("session_id"), "ts": e.get("started_at") or e["ts"],
                             "reason": e.get("reason"), "tool": e.get("tool"),
@@ -809,11 +915,7 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
                            for e in events if e.get("type") == "recording_gap"]
         + [{"session_id": u["session_id"], "ts": u["ts"], "reason": "unreadable_tool_call",
             "tool": u["tool"], "count": 1} for u in undetermined],
-        "test_result_gaps": [{"session_id": e.get("session_id"), "ts": e["ts"],
-                              "command": e.get("command"), "reason": e.get("note") or 'unknown',
-                              "matched": e.get("matched") or 'invocation',
-                              "background": bool(e.get("background"))}
-                             for e in events if e.get("type") == "test_run" and e.get("results") is None],
+        "test_result_gaps": test_gaps,
         "test_configuration": [{k: mask(t.get(k)) for k in ('match', 'report', 'format')}
                                for t in load_config(root)['tests']],
         "execution_context": prompts.execution_context(root),
@@ -838,6 +940,7 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         "rejected": rejected,
         "sessions": session_rows,
         "unrecorded_calls": finish(grouped_unrecorded.values()),
+        "unrecorded_calls_v10": finish(grouped_unrecorded_v10.values()),   # 版10までのレポートの検査だけに使う
         "reading_plan": reading_plan(session_rows, load_config(root)["retro_read_chars"]),
         "fix_candidates": candidates,
         "fix_excluded": excluded,
@@ -886,6 +989,8 @@ def render(data, show_prompts=False, section=None, cap=None):
     if section is None and cap is not None:
         lines.append("- 各一覧は上位だけを出しています。節ごとの全件は `--section <%s>` で出します。"
                      % "|".join(SECTIONS))
+    if want("summary") and data.get("health"):   # 版10までの形にそろえた集約（as_version）には無い
+        lines += ["", diagnose.HEALTH_HEADING, "", diagnose.HEALTH_INTRO, ""] + diagnose.health_lines(data["health"])
     if want("plan"):
         lines += render_plan(data["reading_plan"])
     if want("review"):
@@ -1020,6 +1125,9 @@ def render_tools(data, cap):
     for kind, short, title in TOOL_KINDS:
         found = [r for r in data["tool_failures"] if r["type"] == kind]
         lines += ["", "## %s（%d 種類）" % (title, len(found)), ""]
+        if kind == "tool_failure" and data.get("no_match_exits"):
+            lines += ["grep の一致なしなど、終了コードが失敗を表さない実行 %d 回は、失敗に数えていません。"
+                      % data["no_match_exits"], ""]
         if not found:
             lines.append("なし")
         rows, more = capped(found, cap, "tools")
@@ -1091,7 +1199,8 @@ def render_files(data, cap):
 
 def render_harness(data, cap):
     lines = ["", "## ハーネスの診断（ファイルから決まる値。一歩先の改善案の手がかり）", ""]
-    lines += diagnose.lines(data["diagnostics"], data["burden"], cap)
+    lines += diagnose.lines(data["diagnostics"], data["burden"], cap, health=data.get("health"),
+                            fold=cap is not None)
     lines += ["", "## 比較対象の所在（本文は未確認）", ""]
     for entry in data["harness"]:
         lines.append("- %s `%s`: %s" % (entry["scope"], entry["path"], entry["status"]))
@@ -1297,6 +1406,7 @@ def render_review(data, cap=None):
             applied = "、反映日は不明（対象のファイルの記載なし。採用の時刻で比べる）"
         lines.append("- `%s` %s（対象の型 `%s`、採用 %s%s）：%s" % (
             row["id"], row["title"], row["target"], row["decided_at"], applied, counts))
+        lines += renamed_note(row)
     lines += more_adopted
     if data.get("ambiguous_decisions"):
         lines += ["", "番号が重複した案への判断（%s）は、どの案のものか決まらないので、追跡から外しています。"
@@ -1310,6 +1420,7 @@ def render_review(data, cap=None):
             recent = "数えられない" if row["recent"] is None else "%d 回" % row["recent"]
             lines.append("- `%s` %s（対象の型 `%s`）：期間内の発生 %s" % (
                 row["id"], row["title"], row["target"] or "記載なし", recent))
+            lines += renamed_note(row)
     if data.get("answers"):
         lines += ["", "## 前回までの回答（%d 件）" % len(data["answers"]), "",
                   "以前のレポートで、利用者に確かめたことです。新しい観測が無ければ、同じことを聞き直しません。"
@@ -1326,8 +1437,17 @@ def render_review(data, cap=None):
             after = "数えられない" if row["after"] is None else "%d 回" % row["after"]
             lines.append("- `%s` %s（対象の型 `%s`、見送り %s）：その後の発生 %s。理由：%s" % (
                 row["id"], row["title"], row["target"], row["decided_at"], after, row["reason"] or "記載なし"))
+            lines += renamed_note(row)
         lines += more
     return lines
+
+
+def renamed_note(row):
+    """版10までの見出しで書かれた対象の型が、今の見出しで何になるかの注記（表示だけ）。"""
+    if not row.get("now"):
+        return []
+    return ["  - 今の見出しでは %s（版10までの見出しで書かれた案。発生の数は、そのころの見出しで数えている）"
+            % "、".join("`%s`" % name for name in row["now"])]
 
 
 def render_sessions(sessions, cap=None):
@@ -1415,11 +1535,20 @@ def as_version(data, version):
     版6で、手作業の確認（ノートの種類 manual_check）のあるトピックを、セッションの数にかかわらず
     対象の型にした。版5までのレポートは、手作業の確認を数えないトピックで比べる（そのころの
     ノートに、この種類は無かった。更新の後にノートを書き直しても、以前のレポートの検証値を変えない）。
+    版11で、失敗の見出しを commands.failure_key に変え、grep の一致なしなど（失敗でない終了）を
+    失敗に数えないようにし、記録の健康診断を足した。版10までは、そのころの見出しで、除かずにまとめた
+    もの（tool_failures_v10、unrecorded_calls_v10）で比べ、健康診断を無しにする。
     """
-    if version >= 8:
+    if version >= 11:
         return data
+    shaped = dict(data, tool_failures=data.get("tool_failures_v10", data["tool_failures"]),
+                  unrecorded_calls=data.get("unrecorded_calls_v10", data["unrecorded_calls"]), health=None)
+    if version >= 8:
+        shaped["report_facts"] = reportcheck.facts(shaped)
+        shaped["burden"] = diagnose.burden(shaped)   # 対象の型から作るので、作り直す
+        return shaped
     # 版8で、承認の繰り返しの候補（approval:<見出し>）を対象の型に足した。版7までの検証値には無い。
-    shaped = dict(data, approvals=None)
+    shaped["approvals"] = None
     if version < 6:
         shaped["topics"] = data.get("topics_v5", data["topics"])
     if version >= 4:
@@ -1477,6 +1606,9 @@ def new_report(root, data, with_debug=False):
     if session and not re.fullmatch(r"[A-Za-z0-9._-]+", session):
         session = None
     found = debug.facts(root, skeleton.VERSION, session) if with_debug else None
+    if found is not None and data.get("health"):
+        # 記録の健康診断の欠けは、kiroku の不具合か使い方による。エージェントに任せず、スクリプトが書く（版11から）。
+        found["health"] = diagnose.health_problems(data["health"])
     compared_now = practices.snapshot(data["practices"])   # 集を更新しても、このレポートの照合が崩れないよう控える
     text = skeleton.build(root, data, GAP_REASONS, session, debug=found, practices=compared_now)
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()

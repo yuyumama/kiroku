@@ -63,6 +63,9 @@ DEFAULT_CONFIG = {
     # 承認を許可の候補にする、承認した別々のセッションの数。1つのセッションに固まった承認は、
     # その場限りの作業とみなす。最初の値で、根拠は薄い。
     "approval_min_sessions": 2,
+    # 常時読み込みの決まり（steering と AGENTS.md）の合計の目安（文字数）。超えているとき、常時読み込みの
+    # ファイルに足す案には、削るもの・移すものを書かせる（骨組みの版12から）。最初の値で、根拠は薄い。
+    "steering_always_chars": 8000,
 }
 EXIT_CODE_RE = re.compile(r"Exit Code:\s*(-?\d+)\s*$")
 TIMEOUT_RE = re.compile(r"(?i)\btimed out after\b")
@@ -178,7 +181,8 @@ COUNT_KEYS = {"output_tail_chars": "失敗の出力を残さない", "one_step_m
 
 
 # 1 以上の整数で指定する項目と、その意味。範囲外や数でない値は、既定値で動く。
-POSITIVE_KEYS = {"approval_min_sessions": "承認を許可の候補にする、別々のセッションの数"}
+POSITIVE_KEYS = {"approval_min_sessions": "承認を許可の候補にする、別々のセッションの数",
+                 "steering_always_chars": "常時読み込みの決まりの合計の目安（文字数）"}
 
 
 def positive_setting(config, key):
@@ -369,7 +373,7 @@ def may_share_report(first, second):
         if is_plain:
             # `**` は階層をまたぐ。fnmatch の `*` は `/` にも当たるので、広めの判定になる。
             return fnmatch.fnmatch(path, pattern.replace("**/", "*"))
-    heads = [re.split(r"[*?\[]", p, 1)[0].rsplit("/", 1)[0] for p in (first, second)]
+    heads = [re.split(r"[*?\[]", p, maxsplit=1)[0].rsplit("/", 1)[0] for p in (first, second)]
     return heads[0].startswith(heads[1]) or heads[1].startswith(heads[0])
 
 

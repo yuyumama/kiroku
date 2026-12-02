@@ -132,6 +132,15 @@ def summarize(root, since, until):
                   "| 観点 | 採用 | 見送り | 未判断 |", "|---|---|---|---|"]
         for lens, counts in sorted(lenses.items(), key=lambda item: int(item[0][1:])):
             lines.append("| %s | %d | %d | %d |" % (lens, counts["adopted"], counts["rejected"], counts["undecided"]))
+    forms = collections.defaultdict(collections.Counter)
+    for proposal in proposals:
+        if proposal["id"] not in ambiguous:
+            forms[proposal.get("form") or "記載なし"][known.get(proposal["id"], {}).get("decision", "undecided")] += 1
+    if forms:
+        # 決まりの文章（steering）を足す案ばかりになっていないかを見るため（骨組みの版12から、形の検査がある）。
+        lines += ["", "案の形（最初に書いた形）：", "", "| 形 | 採用 | 見送り | 未判断 |", "|---|---|---|---|"]
+        for form, counts in sorted(forms.items(), key=lambda item: (-sum(item[1].values()), item[0])):
+            lines.append("| %s | %d | %d | %d |" % (form, counts["adopted"], counts["rejected"], counts["undecided"]))
     if ambiguous:
         lines.append("")
         lines.append("番号が重複した案：%d 件（%d 個の番号）。採用・見送りの数と追跡から外しています。" % (

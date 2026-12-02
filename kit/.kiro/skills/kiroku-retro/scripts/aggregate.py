@@ -1003,7 +1003,10 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
                                     session_ids=[s["session_id"] for s in session_rows])
         if with_prompts else None,
         "harness": harness.inventory(root),
-        "steering": harness.steering_weight(root),
+        "steering": dict(harness.steering_weight(root),
+                         guide=positive_setting(load_config(root), "steering_always_chars")),
+        # kiroku 以外の skill、エージェント、hook の説明文。文章を足す前に、既存の仕組みを使えないかを見る。
+        "mechanisms": harness.mechanisms(root),
         "diagnostics": diagnostics,
         "recording_start": (lambda m: m.isoformat() if m else None)(recording_start(data_dir)),
         "approvals": approvals.summarize(approval_answers, approval_logs, approval_hashes, since, until,
@@ -1292,7 +1295,25 @@ def render_harness(data, cap):
         lines.extend("  - `%s`" % path for path in rows)
         if len(rows) < len(entry["files"]):
             lines.append("  - ほか %d 個。全件は `--section harness` で出します。" % (len(entry["files"]) - len(rows)))
-    return lines + render_steering(data["steering"])
+    return lines + render_mechanisms(data.get("mechanisms") or [], cap) + render_steering(data["steering"])
+
+
+MECHANISM_KINDS = (("skill", "skill"), ("agent", "エージェント"), ("hook", "hook"), ("unread", "読めない定義"))
+
+
+def render_mechanisms(rows, cap):
+    """kiroku 以外の skill、エージェント、hook の説明文。案を作る前に、既存の仕組みを使えないかを見る。"""
+    lines = ["", "## 既存の仕組み（kiroku 以外の skill、エージェント、hook の説明文）", "",
+             "決まりの文章を足す前に、型に関わる仕組みが既にないかを見ます。関わりそうなものは、本文を開いて確かめます。", ""]
+    if not rows:
+        return lines + ["なし"]
+    shown, more = capped(rows, None if cap is None else cap * 2, "harness")
+    for row in shown:
+        label = dict(MECHANISM_KINDS)[row["kind"]]
+        trigger = "、トリガー %s" % row["trigger"] if row["kind"] == "hook" else ""
+        lines.append("- %s `%s`（`%s`%s）：%s" % (label, row["name"], row["path"], trigger,
+                                               row["description"] or "説明文なし"))
+    return lines + more
 
 
 def render_approvals(found, cap=None):
@@ -1348,8 +1369,9 @@ def render_steering(weight):
     lines += ["| 範囲 | パス | 読み込みの条件 | 文字数 |", "|---|---|---|---|"]
     for row in weight["files"]:
         lines.append("| %s | `%s` | %s | %d |" % (row["scope"], row["display"], row["inclusion"], row["chars"]))
-    note = "。目安の %d 文字を超えています" % STEERING_GUIDE_CHARS \
-        if weight["always_total"] > STEERING_GUIDE_CHARS else ""
+    guide = weight.get("guide") or STEERING_GUIDE_CHARS
+    note = "。目安の %d 文字を超えています（設定の steering_always_chars）" % guide \
+        if weight["always_total"] > guide else ""
     lines += ["", "常時読み込みの合計：%d 文字（プロジェクト内 %d、ユーザー共通 %d）%s" % (
         weight["always_total"], weight["always_chars"]["project"], weight["always_chars"]["user"], note)]
     if any(row["display"].endswith("/AGENTS.md") and not row["display"].startswith(("~", ".kiro/"))
@@ -1622,7 +1644,12 @@ def as_version(data, version):
     版11で、失敗の見出しを commands.failure_key に変え、grep の一致なしなど（失敗でない終了）を
     失敗に数えないようにし、記録の健康診断を足した。版10までは、そのころの見出しで、除かずにまとめた
     もの（tool_failures_v10、unrecorded_calls_v10）で比べ、健康診断を無しにする。
+    版12で、集約の出力に既存の仕組み（skill、エージェント、hook）の一覧を足した。そこに出たパスは
+    質問の手がかりになるので、版11までは一覧を無しにして、手がかりの照合を作ったときのままにする。
     """
+    if version >= 12:
+        return data
+    data = dict(data, mechanisms=[])
     if version >= 11:
         return data
     shaped = dict(data, tool_failures=data.get("tool_failures_v10", data["tool_failures"]),
@@ -1676,6 +1703,31 @@ def clues(data):
     return known
 
 
+def budget_snapshot(data):
+    """常時読み込みの決まり（steering と AGENTS.md）の控え。
+
+    {"files": 常時読み込みのファイル, "other": それ以外の steering, "total": 合計, "guide": 目安}。パスは表示の形。
+    other は、新しく作るファイル（既定で常時読み込みになる）と、既にある条件付きのファイルを分けるのに使う。
+    """
+    weight = data.get("steering") or {}
+    rows = weight.get("files") or []
+    return {"files": [row["display"] for row in rows if row.get("inclusion") == "always"],
+            "other": [row["display"] for row in rows if row.get("inclusion") != "always"],
+            "total": weight.get("always_total") or 0,
+            "guide": weight.get("guide") or STEERING_GUIDE_CHARS}
+
+
+def kept_budget(state, name):
+    """骨組みを作った時点の、常時読み込みの決まりの控え。無い、形が違うときは None。"""
+    budgets = state.get("report_budget") if isinstance(state.get("report_budget"), dict) else {}
+    kept = budgets.get(name)
+    if not isinstance(kept, dict) or not all(isinstance(kept.get(k, []), list) for k in ("files", "other")) \
+            or not all(isinstance(path, str) for k in ("files", "other") for path in kept.get(k, [])) \
+            or not all(isinstance(kept.get(k), int) for k in ("total", "guide")):
+        return None
+    return kept
+
+
 def new_report(root, data, with_debug=False):
     """レポートの骨組みを保存先に作る。
 
@@ -1694,7 +1746,8 @@ def new_report(root, data, with_debug=False):
         # 記録の健康診断の欠けは、kiroku の不具合か使い方による。エージェントに任せず、スクリプトが書く（版11から）。
         found["health"] = diagnose.health_problems(data["health"])
     compared_now = practices.snapshot(data["practices"])   # 集を更新しても、このレポートの照合が崩れないよう控える
-    text = skeleton.build(root, data, GAP_REASONS, session, debug=found, practices=compared_now)
+    budget_now = budget_snapshot(data)   # 常時読み込みの決まりの控え。ファイルを直した後も、このレポートの検査を変えない
+    text = skeleton.build(root, data, GAP_REASONS, session, debug=found, practices=compared_now, budget=budget_now)
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
     os.makedirs(directory, exist_ok=True)
     chosen, skipped = None, []
@@ -1757,6 +1810,10 @@ def new_report(root, data, with_debug=False):
         compared = state.get("report_practices") if isinstance(state.get("report_practices"), dict) else {}
         compared[chosen] = compared_now
         state["report_practices"] = compared
+        # 常時読み込みの決まりの控え（版12から）。検査は、この控えで「削る・移すもの」を求めるかを決める。
+        budgets = state.get("report_budget") if isinstance(state.get("report_budget"), dict) else {}
+        budgets[chosen] = budget_now
+        state["report_budget"] = budgets
         if session:
             made[chosen] = session
             state["report_sessions"] = made
@@ -1850,6 +1907,13 @@ def main(argv=None):
             errors = reportcheck.validate(body, data['report_facts'], numbers=form >= 4, extra=practice_targets)
             if form >= 9:   # 版9から。以前のレポートは、作ったときの規則のまま
                 errors += reportcheck.untracked(body, set(data['report_facts']['targets']) | practice_targets)
+            budget = kept_budget(state, name) if form >= 12 else None
+            if form >= 12:   # 版12から。案の形の検査（仕組みにしない理由、効かなかった理由、削る・移すもの）
+                shaped, told = reportcheck.form_rules(body, budget)
+                errors += shaped
+                notices += told
+                if budget is None:
+                    notices.append("常時読み込みの決まりの控えが無いので、「削る・移すもの」の検査はしていません。")
             if form >= 7 and compared is None:
                 notices.append("ベストプラクティス集との照らし合わせの節は、控えが無いので、スクリプトが書いた行を照合していません。")
             if form:
@@ -1862,11 +1926,11 @@ def main(argv=None):
                 # 版1は表記が違うので、行は照合しない（欄の残りだけを見る）。
                 try:
                     expected = skeleton.build(root, data, GAP_REASONS, made_by, version=min(form, skeleton.VERSION),
-                                              debug=found, practices=compared) if form >= 2 else ""
+                                              debug=found, practices=compared, budget=budget) if form >= 2 else ""
                 except (KeyError, TypeError, ValueError):   # 控えの形が読めない
                     found = None
                     expected = skeleton.build(root, data, GAP_REASONS, made_by, version=min(form, skeleton.VERSION),
-                                              practices=compared)
+                                              practices=compared, budget=budget)
                 errors += skeleton.validate(body, expected)
                 if debug.HEADING in body.splitlines():
                     if found is None:

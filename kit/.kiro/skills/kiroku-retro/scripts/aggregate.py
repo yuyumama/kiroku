@@ -166,6 +166,41 @@ class Repo:
         return moves
 
 
+class PlaceRepo(Repo):
+    """ワークツリーでの出来事を調べる。git のオブジェクト（コミット、ファイルの中身）は、ワークツリーの間で
+    共有されているので主のリポジトリで読み、HEAD の動きと今のファイルは、そのワークツリーで読む
+    （git-scm.com の git-worktree：HEAD と index はワークツリーごと）。ワークツリーが消えていれば、
+    HEAD の動きは空、今のファイルは読めない（current_hashes は None を返す）。
+    """
+
+    def __init__(self, main, place):
+        super().__init__(main.root)
+        self._blob, self._diff, self._tree = main._blob, main._diff, main._tree   # 読んだ結果は主と共有する
+        self.place = place
+        self.exists = os.path.isdir(place)
+
+    def head_moves(self):
+        if self._moves is None:
+            self._moves = Repo(self.place)._head_moves() if self.exists else []
+        return self._moves
+
+    def current_hashes(self, paths):
+        if not self.exists:
+            return None
+        return Repo(self.place).current_hashes(paths)
+
+
+def repos_for(repo, root):
+    """出来事のワークツリー（主のフォルダは None）から、それを調べる Repo を返す関数。"""
+    made = {None: repo}
+
+    def place_repo(place):
+        if place not in made:
+            made[place] = PlaceRepo(repo, os.path.normpath(os.path.join(root, place)))
+        return made[place]
+    return place_repo
+
+
 def parse_time(text):
     return datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
 
@@ -404,7 +439,24 @@ def merged_between(repo, base, run):
                    if start <= moved <= end and subject.startswith(("merge", "pull", "rebase"))})
 
 
-def classify_failures(repo, runs):
+def classify_failures(repo, runs, place_repo=None):
+    """テストの失敗を分類する。基準（全テスト成功、最後に通った実行）は、ワークツリーごとに分ける。
+
+    別のブランチのワークツリーで通った結果を基準にすると、回帰候補と取り違えるため。主のフォルダの実行と、
+    ワークツリーの記録が無い以前の実行は、1つのまとまり（None）になる（以前と同じ分類）。
+    """
+    groups = collections.OrderedDict()
+    for run in runs:
+        groups.setdefault(run.get("worktree"), []).append(run)
+    failures = []
+    for place, group in groups.items():
+        failures += _classify(place_repo(place) if place_repo else repo, group)
+    if len(groups) > 1:
+        failures.sort(key=lambda f: f["_time"])
+    return failures
+
+
+def _classify(repo, runs):
     """全期間のテスト実行を時刻順に見て、失敗を1件ずつ分類する。
 
     回帰かどうかは、そのテストが最後に通った実行を基準に、テストファイルが変わったかで見る。
@@ -455,7 +507,7 @@ def classify_failures(repo, runs):
                 failures.append({
                     "test_id": test_id, "class": kind, "basis": basis, "ts": run["ts"],
                     "_time": run["_time"], "session_id": run.get("session_id"),
-                    "command": run.get("command"),
+                    "command": run.get("command"), "worktree": run.get("worktree"),
                 })
             for test_id in all_ids(run):
                 first_seen.setdefault(test_id, index)
@@ -472,17 +524,33 @@ def mentions(command, path):
     return bool(re.search(r"(?:^|[\s/'\"=(:])" + re.escape(name) + r"(?=$|[\s'\";:)|&>,])", command))
 
 
-def fix_candidates(repo, writes, calls=()):
+def fix_candidates(repo, writes, calls=(), place_repo=None):
     """エージェントが書き込みツールで最後に書いた内容と、いまの内容が違うファイルを探す。
 
     誰が変えたかは分からない。人の手直しのほか、エージェントがシェルで書き換えた場合（ヒアドキュメント、
     sed、整形コマンド）も、書き込みの記録が残らないので、ここに入る。calls（セッションログのシェル実行。
     [(時刻, コマンド)]）のうち、書き込みの後にそのファイルの名前が出るものを、手がかりとして添える。
+    ワークツリーへの書き込みは、そのワークツリーの今の中身と比べる。消えたワークツリーは、比べられないので外す。
     """
-    last = {}
+    by_place = collections.OrderedDict()
     for event in writes:
-        last[event["path"]] = event
+        by_place.setdefault(event.get("worktree"), {})[event["path"]] = event
+    candidates, excluded = [], []
+    for place, last in by_place.items():
+        place_candidates, place_excluded = _fix_candidates(
+            place_repo(place) if place_repo else repo, last, calls)
+        for row in place_candidates + place_excluded:
+            if place:
+                row["worktree"] = place
+        candidates += place_candidates
+        excluded += place_excluded
+    return candidates, excluded
+
+
+def _fix_candidates(repo, last, calls):
     current = repo.current_hashes(sorted(last))
+    if current is None:
+        return [], []   # 消えたワークツリー。今の中身が無いので、手直しかどうかを決められない
     moves = repo.head_moves()
     candidates, excluded = [], []
     for path, event in sorted(last.items()):
@@ -530,19 +598,22 @@ def rework_candidates(events):
             turn[session] = turn.get(session, 0) + 1
             prompt_of[(session, turn[session])] = event
         elif event.get("type") == "write" and turn.get(session):
-            turns = touched.setdefault((session, event["path"]), [])
+            turns = touched.setdefault((session, event.get("worktree"), event["path"]), [])
             if turn[session] not in turns:
                 turns.append(turn[session])
     rows = []
-    for (session, path), turns in touched.items():
+    for (session, place, path), turns in touched.items():
         if len(turns) < 2:
             continue
-        rows.append({
+        row = {
             "path": path, "session_id": session, "turns": len(turns),
             "prompts": [{"ts": prompt_of[(session, n)]["ts"]}
                         for n in turns[1:]],
-        })
-    return sorted(rows, key=lambda r: (-r["turns"], r["path"]))
+        }
+        if place:
+            row["worktree"] = place
+        rows.append(row)
+    return sorted(rows, key=lambda r: (-r["turns"], r.get("worktree") or "", r["path"]))
 
 
 def counted_run(event):
@@ -641,6 +712,11 @@ def recording_health(events, test_gaps, configured):
     同じ記録からは、いつも同じ結果になる（骨組みの行の照合に使うため）。
     """
     taken = sum(1 for e in events if e.get("type") == "test_run" and e.get("results") is not None)
+    # ワークツリーで動いたテストと、ワークツリーの中の書き込み（記録したもの）。ワークツリーでの作業を
+    # 記録できているかを、ふだんの振り返りで確かめるために出す（worktree-design.md の7節）。
+    taken_in_trees = sum(1 for e in events if e.get("type") == "test_run" and e.get("results") is not None
+                         and e.get("worktree"))
+    tree_writes = {(e["worktree"], e.get("path")) for e in events if e.get("type") == "write" and e.get("worktree")}
     reasons = collections.Counter(str(g["reason"]) for g in test_gaps)
     written = {}
     for event in events:
@@ -651,9 +727,11 @@ def recording_health(events, test_gaps, configured):
     trees = {row["worktree"] for row in written.values() if row["worktree"]}
     return {
         "tests": {"configured": configured, "taken": taken, "unknown": len(test_gaps),
+                  "taken_in_worktrees": taken_in_trees,
                   "reasons": [[reason, count] for reason, count in
                               sorted(reasons.items(), key=lambda item: (-item[1], item[0]))],
                   "blind": bool(configured and test_gaps and not taken)},
+        "worktrees": {"files": len(tree_writes), "worktrees": len({place for place, _ in tree_writes})},
         "outside": {"files": len(written),
                     "sessions": len(set().union(*(row["sessions"] for row in written.values()))) if written else 0,
                     "worktree_files": sum(1 for row in written.values() if row["worktree"]),
@@ -689,7 +767,8 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
     events = [e for e in events if not (e.get("session_id") in retro and e["_time"] >= retro[e["session_id"]])]
     retro_excluded = recorded_total - len(events)
     runs = [e for e in events if e.get("type") == "test_run"]
-    failures = classify_failures(repo, runs)  # 基準が要るので、分類は全期間で行う
+    place_repo = repos_for(repo, root)   # ワークツリーでの出来事は、そのワークツリーの HEAD の動きと中身で調べる
+    failures = classify_failures(repo, runs, place_repo)  # 基準が要るので、分類は全期間で行う
 
     def inside(item):
         return (since is None or item["_time"] >= since) and (until is None or item["_time"] < until)
@@ -835,7 +914,7 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         elif kind == "write":
             # 1回の書き込みは PostFileSave と PostToolUse の両方で記録されるので、まとめて数える。
             session = event.get("session_id")
-            key = (session, event.get("path"))
+            key = (session, event.get("worktree"), event.get("path"))
             version = (event.get("hash"), turns[session], period_key(event["_time"], by))
             if key not in last_writes or last_writes[key] != version:
                 last_writes[key] = version
@@ -877,7 +956,7 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
     calls, undetermined = prompts.unrecorded_calls(root, known, since, until)
     writes = [e for e in events if e.get("type") == "write"]
     candidates, excluded = fix_candidates(repo, writes, prompts.shell_calls(
-        root, known, min(e["_time"] for e in writes)) if writes else [])
+        root, known, min(e["_time"] for e in writes)) if writes else [], place_repo)
     grouped_unrecorded = group_unrecorded(calls, failure_key)
     grouped_unrecorded_v10 = group_unrecorded(calls, command_key)   # 版10までのレポートの骨組みの行に使う
     first = all_events[0]["_time"] if all_events else None
@@ -1164,6 +1243,11 @@ def render_unrecorded(data, cap):
     return lines
 
 
+def shown_path(row):
+    """書き込みのパス。ワークツリーの中のものは、主のフォルダからのパス（`../wt/src/app.py`）で出す。"""
+    return "%s/%s" % (row["worktree"], row["path"]) if row.get("worktree") else row["path"]
+
+
 def render_files(data, cap):
     rework = data["rework_candidates"]
     lines = ["", "## 書き直し候補（%d 件）" % len(rework), "",
@@ -1174,7 +1258,7 @@ def render_files(data, cap):
     rows, more = capped(rework, cap, "files")
     for row in rows:
         lines.append("- `%s`：%d 回の発話で書き込み（session `%s`）" % (
-            row["path"], row["turns"], row["session_id"]))
+            shown_path(row), row["turns"], row["session_id"]))
         for prompt in row["prompts"][:3 if cap is not None else 5]:
             lines.append("  - 発話の時刻：%s" % prompt["ts"])
     lines += more
@@ -1190,7 +1274,7 @@ def render_files(data, cap):
         hint = "。その後のシェル実行に、このファイルの名前が出る：%s（エージェントのシェルでの変更の可能性）" % (
             "、".join("`%s`" % key for key in row["shell_after"])) if row.get("shell_after") else ""
         lines.append("- `%s`：%s。エージェントの最後の書き込みは %s（session `%s`）%s" % (
-            row["path"], row["status"], row["written_at"], row["session_id"], hint))
+            shown_path(row), row["status"], row["written_at"], row["session_id"], hint))
     lines += more
     if data["fix_excluded"]:
         lines += ["", "merge などによる変更として除いたもの：%d 件" % len(data["fix_excluded"])]

@@ -96,7 +96,7 @@ class NoMatchTest(unittest.TestCase):
 
 
 class OutsideWriteTest(Sandbox):
-    """リポジトリの外（ワークツリーなど）への書き込みは、黙って捨てずに数える。"""
+    """リポジトリの外への書き込みは、黙って捨てずに数える。このリポジトリのワークツリーの中は、記録する。"""
 
     def worktree(self):
         place = self.root + "-wt"
@@ -107,7 +107,7 @@ class OutsideWriteTest(Sandbox):
     def write_tool(self, path):
         return self.hook({"hook_event_name": "PostToolUse", "tool_name": "fs_write", "tool_input": {"path": path}})
 
-    def test_writes_outside_the_repository_are_counted_with_their_worktree(self):
+    def test_writes_outside_the_repository_are_counted_and_worktree_writes_are_recorded(self):
         place = self.worktree()
         inside_tree = os.path.join(place, "src", "app.py")
         os.makedirs(os.path.dirname(inside_tree))
@@ -119,16 +119,18 @@ class OutsideWriteTest(Sandbox):
         for path in (inside_tree, inside_tree, loose):   # 同じファイルへの2回の書き込みは、1ファイルに数える
             done = self.write_tool(path)
             self.assertEqual((done.returncode, done.stdout), (0, ""))   # 記録の処理は、何も出さずに 0 で終わる
-        events = [e for e in self.events() if e["type"] == "write_outside"]
-        self.assertEqual(len(events), 3)
-        self.assertEqual(events[0]["worktree"], "../" + os.path.basename(place))
-        self.assertNotIn("worktree", events[2])
-        self.assertFalse([e for e in self.events() if e["type"] == "write"])   # 書き込みの数には入れない
+        outside = [e for e in self.events() if e["type"] == "write_outside"]
+        self.assertEqual(len(outside), 1)
+        self.assertNotIn("worktree", outside[0])
+        written = [e for e in self.events() if e["type"] == "write"]
+        self.assertEqual({(e["worktree"], e["path"]) for e in written}, {("../" + os.path.basename(place), "src/app.py")})
         data = aggregate.aggregate(self.root)
-        self.assertEqual(data["health"]["outside"], {"files": 2, "sessions": 1, "worktree_files": 1, "worktrees": 1})
+        self.assertEqual(data["health"]["outside"], {"files": 1, "sessions": 1, "worktree_files": 0, "worktrees": 0})
+        self.assertEqual(data["health"]["worktrees"], {"files": 1, "worktrees": 1})
         text = aggregate.render(data)
-        self.assertIn("リポジトリの外のファイルへの書き込み：2 ファイル（1 セッション）。うち、このリポジトリの"
-                      "ワークツリーの中 1 ファイル（ワークツリー 1 個）", text)
+        self.assertIn("リポジトリの外のファイルへの書き込み：1 ファイル（1 セッション）。kiroku は", text)
+        self.assertIn("- ワークツリーの中の書き込み：1 ファイル（ワークツリー 1 個）。主のフォルダの書き込みと同じく"
+                      "記録しています。", text)
 
 
 class FailureCountTest(Sandbox):

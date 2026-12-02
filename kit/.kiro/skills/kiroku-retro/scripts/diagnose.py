@@ -681,8 +681,71 @@ def _capped(rows, cap):
     return rows[:cap], ["  - ほか %d 件。全件は `aggregate.py --section harness` で出します。" % (len(rows) - cap)]
 
 
-def lines(found, rows, cap=None):
-    """診断値を、人が読む行にする。骨組みと集約の表示で同じ文面を使う。cap は一覧1つあたりの件数。"""
+HEALTH_HEADING = "## 記録の健康診断"
+HEALTH_INTRO = ("次は、スクリプトが記録から数えた、記録の欠けです。記録が欠けているところに何も出ないのは、"
+                "問題が無いからではありません。")
+
+
+def health_problems(health):
+    """記録の健康診断で見つかった欠け（ふだんの言葉の短い句）。無ければ空。"""
+    found = []
+    if health["tests"]["blind"]:
+        found.append("テストの結果を1件も取り込めていない")
+    if health["outside"]["files"]:
+        found.append("リポジトリの外のファイルへの書き込み（%d ファイル）を記録していない" % health["outside"]["files"])
+    return found
+
+
+def health_summary(health):
+    """骨組みの冒頭に置く1行（版11から）。欠けがあれば、まとめを読む前に分かるようにする。"""
+    problems = health_problems(health)
+    return "- 記録の健康診断：%s（下の「%s」）" % (
+        "。".join(problems) if problems else "記録の欠けは見つかっていない", HEALTH_HEADING[3:])
+
+
+def health_lines(health):
+    """記録の健康診断の行。骨組みと集約の表示で同じ文面を使う。同じ記録からは、いつも同じ文面になる。"""
+    tests, outside = health["tests"], health["outside"]
+    total = tests["taken"] + tests["unknown"]
+    reasons = "、".join("`%s` %d 件" % (reason, count) for reason, count in tests["reasons"][:2])
+    if len(tests["reasons"]) > 2:
+        reasons += "、ほか %d 件" % sum(count for _, count in tests["reasons"][2:])
+    if not tests["configured"]:
+        out = ["- テストの結果：テストの記録設定が無いので、取り込んでいません。"]
+    elif not total:
+        out = ["- テストの結果：テストの記録設定に当たる実行は、この期間にありません。"]
+    elif not tests["unknown"]:
+        out = ["- テストの結果：テストの記録設定に当たる実行 %d 件。すべて結果を取り込めました。" % total]
+    else:
+        out = ["- テストの結果：テストの記録設定に当たる実行 %d 件のうち、結果を取り込めたもの %d 件、結果不明 %d 件"
+               "（多い理由：%s）。結果不明には、テストの名前に触れただけのコマンドも入ります。" % (
+                   total, tests["taken"], tests["unknown"], reasons)]
+    if tests["blind"]:
+        out.append("  - この期間は、テストの結果を1件も取り込めていません。テストの失敗の型と、書き込みの後のテストの数"
+                   "（`D5`）は、この期間の根拠になりません。テストを、Kiro を起動したフォルダの外（ワークツリーなど）で"
+                   "動かしている、テストの結果のファイル（JUnit）の場所が設定と違う、などが考えられます（未確認）。")
+    if outside["files"]:
+        trees = "。うち、このリポジトリのワークツリーの中 %d ファイル（ワークツリー %d 個）" % (
+            outside["worktree_files"], outside["worktrees"]) if outside["worktree_files"] else ""
+        out.append("- リポジトリの外のファイルへの書き込み：%d ファイル（%d セッション）%s。kiroku は、これらの書き込みの"
+                   "中身を記録していません。書き込みの数、書き込みの後のテスト（`D5`）、手直し候補に入っていません。"
+                   % (outside["files"], outside["sessions"], trees))
+    else:
+        out.append("- リポジトリの外のファイルへの書き込み：なし。")
+    return out
+
+
+ONE_OFF_KINDS = ("tool:", "timeout:")   # D6 で、1回だけのものを1行にまとめる種類（版11から）
+
+
+def lines(found, rows, cap=None, health=None, fold=False):
+    """診断値を、人が読む行にする。骨組みと集約の表示で同じ文面を使う。cap は一覧1つあたりの件数。
+
+    health は記録の健康診断（版11から）。テストの結果を取り込めていないとき、D5 の「書き込みの後のテスト」の
+    数を出さない（0件と書くと、確かめていないことの根拠に読まれる。2026-12 の利用者の報告）。
+    fold は、D6 で1回だけのツール失敗とタイムアウトを1行にまとめるか（版11から）。版10までの骨組みは、
+    どちらも渡さずに、そのころの文面で作る。
+    """
     out = []
     for row in found["unloaded"]:
         out.append("- `%s`：読み込みの条件 %s に当たるファイルが、リポジトリに無い。この決まりは読み込まれていない"
@@ -718,18 +781,28 @@ def lines(found, rows, cap=None):
         ci += "（テストの記録設定の match に一致する行が%s）" % ("ある" if sense["ci_runs_tests"] else "無い")
     lint, more = _capped(sense["lint"], cap)
     after = sense.get("after_writes")
+    if after is None:
+        written = ""
+    elif health and health["tests"]["blind"]:
+        written = "記録から：この期間はテストの結果を取り込めていないので、書き込みの後のテストは数えていない（記録の健康診断）。"
+    else:
+        written = ("記録から：書き込みのあったターン %d 件のうち、最後の書き込みの後に同じターンでテスト実行の記録が"
+                   "あるもの %d 件（テストで確かめる必要の無い書き込みも含む）。" % (after["turns"], after["tested"]))
+    if after is not None and health and health["outside"]["files"]:
+        written += "リポジトリの外のファイルへの書き込み（%d ファイル）は、数えていない。" % health["outside"]["files"]
     out += ["- `D5`：事後の検査。テストの記録設定 %d 件。hook（kiroku 自身のものを除く）：%s。pre-commit：%s。"
             "CI：%s。lint・型検査の設定：%s。%s" % (
                 sense["test_configs"], hooks, "、".join("`%s`" % n for n in sense["precommit"]) or "無し", ci,
                 "、".join("`%s`" % n for n in lint) + ("、ほか %d 個" % (len(sense["lint"]) - len(lint)) if more else "")
-                or "無し",
-                "" if after is None else
-                "記録から：書き込みのあったターン %d 件のうち、最後の書き込みの後に同じターンでテスト実行の記録が"
-                "あるもの %d 件（テストで確かめる必要の無い書き込みも含む）。" % (after["turns"], after["tested"]))]
+                or "無し", written)]
     if rows:
         out += ["", "型ごとの負担（`D6`。回数、セッション数、分母に対する割合）："]
-        for row in rows:
+        shown = [row for row in rows if not (fold and row["count"] == 1 and row["target"].startswith(ONE_OFF_KINDS))]
+        for row in shown:
             share = "%d%%" % row["share"] if row["share"] is not None else "分母なし"
             out.append("- `%s`：%d 回、%d セッション（%s %d 件のうち %s）" % (
                 row["target"], row["count"], row["sessions"], row["base_label"], row["base"], share))
+        if len(shown) < len(rows):
+            out.append("- このほか、1回だけのツール失敗とタイムアウト：%d 種類（一覧は `aggregate.py --section tools`）。"
+                       % (len(rows) - len(shown)))
     return out

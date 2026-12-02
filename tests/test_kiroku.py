@@ -14,6 +14,9 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 KIT = os.path.join(HERE, "..", "kit", ".kiro", "skills", "kiroku-retro", "scripts")
 RECORD = os.path.join(KIT, "record.py")
+# 配布するスクリプトを import すると、そのフォルダに __pycache__ ができる（スクリプトの中の
+# dont_write_bytecode は、そのスクリプト自身の読み込みより後に効く）。テストが kit/ の中に作らないようにする。
+sys.dont_write_bytecode = True
 sys.path.insert(0, KIT)
 import aggregate  # noqa: E402
 import excerpt  # noqa: E402

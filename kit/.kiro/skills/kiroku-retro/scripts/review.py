@@ -68,6 +68,13 @@ def summarize(root, since, until):
               "- 判定できなかったシェル実行（recording_gap）：%d 件" % sum(g["count"] for g in data["recording_gaps"]),
               "- 記録処理のエラー（record-errors.log）：%d 行" % count_lines(
                   os.path.join(root, ".kiro", "kiroku", "data", "record-errors.log"))]
+    health = data["health"]
+    lines += ["- 失敗に数えなかった終了（grep の一致なしなど）：%d 回" % data["no_match_exits"],
+              "- テストの記録設定に当たる実行：%d 件（結果を取り込めたもの %d、結果不明 %d）" % (
+                  health["tests"]["taken"] + health["tests"]["unknown"], health["tests"]["taken"],
+                  health["tests"]["unknown"]),
+              "- リポジトリの外のファイルへの書き込み：%d ファイル（うち、このリポジトリのワークツリーの中 %d）" % (
+                  health["outside"]["files"], health["outside"]["worktree_files"])]
 
     sessions = data["sessions"]
     logs = collections.Counter(s["log"] for s in sessions)

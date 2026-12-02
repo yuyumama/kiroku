@@ -609,10 +609,38 @@ def shell_events(payload, root, cwd, retro_dir, config):
     return []
 
 
+def worktree_of(root, relative):
+    """リポジトリの外のパスが、このリポジトリの別のワークツリーの中なら、そのワークツリー（ルートからの相対パス）。"""
+    listed = git(root, "worktree", "list", "--porcelain")
+    if not listed:
+        return None
+    base = os.path.realpath(root)
+    target = os.path.normcase(os.path.realpath(os.path.join(base, relative)))
+    found = None
+    for line in listed.splitlines():
+        if not line.startswith("worktree "):
+            continue
+        tree = os.path.realpath(line[len("worktree "):])
+        if os.path.normcase(tree) == os.path.normcase(base):
+            continue
+        if (target == os.path.normcase(tree) or target.startswith(os.path.normcase(tree) + os.sep)) \
+                and (found is None or len(tree) > len(found)):
+            found = tree
+    return os.path.relpath(found, base).replace(os.sep, "/") if found else None
+
+
 def write_event(root, cwd, path, via, config):
     if not isinstance(path, str) or not path:
         return []
     relative = rel_path(root, path, cwd)
+    if relative == ".." or relative.startswith("../"):
+        # リポジトリの外（ワークツリーなど）への書き込み。中身は記録しないが、黙って捨てずに数える。
+        # 集約の「記録の健康診断」に出す。ワークツリーかどうかは、今の git の状態で、ここで決めて残す。
+        event = {"type": "write_outside", "path": relative, "via": via}
+        tree = worktree_of(root, relative)
+        if tree:
+            event["worktree"] = tree
+        return [event]
     if ignored(relative, config):
         return []
     head = git(root, "rev-parse", "HEAD")

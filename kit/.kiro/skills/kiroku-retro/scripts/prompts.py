@@ -593,7 +593,8 @@ def distill(root, session, since=None, until=None, user_chars=1500, assistant_ch
                         how = "pipe"   # パイプの手前が起動先。終了コードはパイプの後ろのもの
                     turn["tests"].append({"exit_code": code, "matched": how})
                 elif code not in (0, -1):
-                    turn["failed_commands"][commands.key(mask(command))] += 1
+                    # 集約の失敗の見出し（版11から）にそろえる。`cd <ワークツリー> && …` を、フォルダで分けない。
+                    turn["failed_commands"][commands.failure_key(mask(command))] += 1
         elif kind == "assistant":
             text = excerpt.content_text(payload)
             # 実機のログでは、各ターンの最後に "..." だけの応答が入る。文字のある応答だけを採る。

@@ -516,6 +516,9 @@ class OneStepTest(SkeletonBase):
 
     def test_fifth_format_reports_keep_their_clue_rule(self):
         """版5までのレポートでは、ファイルは手がかりにならない（作ったときの版の規則で検査する）。"""
+        # この試験は、今の版の骨組みの目印だけを版5に書き換える。版11から、1回だけのツール失敗は D6 で
+        # 1行にまとめるので、版5の骨組みの行と比べられるよう、失敗を2回にしておく。
+        self.shell("make test", 2)
         clued = ONE_STEP.replace("`D2:.kiro/steering/build.md:make build`、`tool:make test`",
                                  "`.kiro/steering/testing.md`") + \
             "\n- 引用（ファイル）：`.kiro/steering/testing.md`「テストは make test で実行する。」"

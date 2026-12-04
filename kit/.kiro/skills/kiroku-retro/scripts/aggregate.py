@@ -880,7 +880,7 @@ def in_temp(root, path, places):
     return any(target.startswith(place.rstrip(os.sep) + os.sep) for place in places)
 
 
-def recording_health(events, test_gaps, configured, patterns=(), root=None):
+def recording_health(events, test_gaps, configured, patterns=(), root=None, places=None):
     """記録の健康診断。記録から、記録が欠けているところを数える（版11から）。
 
     tests：テストの記録設定に当たる実行のうち、結果を取り込めたものと、結果不明のもの。
@@ -890,9 +890,11 @@ def recording_health(events, test_gaps, configured, patterns=(), root=None):
       に分け（run_kind）、テストの実行の多い理由（run_reasons）を数える（#39 の1・7）。
     outside：リポジトリの外（ワークツリーなど）への書き込み。kiroku は中身を記録しない。
       同じファイルへの書き込みは1つに数える。ワークツリーかどうかは、記録したときに決めた値を使う。
-      版13から、一時フォルダの中への書き込み（temp_files）は、欠けに数えない（#39 の6）。
+      版13から、一時フォルダの中への書き込み（temp_files）は、欠けに数えない（#39 の6）。一時フォルダの場所は
+      環境変数（TMPDIR など）で変わるので、レポートの検査は、骨組みを作った時点の場所（places。state の
+      report_temp）で数える。places が None なら、今の環境の場所（temp_roots）。
     kits：記録した kiroku の版（記録の行の kit。版13から。#39 の5）。版の印の無い行は、印を入れる前の版が書いたもの。
-    同じ記録からは、いつも同じ結果になる（骨組みの行の照合に使うため）。
+    同じ記録と同じ一時フォルダの場所からは、いつも同じ結果になる（骨組みの行の照合に使うため）。
     """
     found = recording_health_v12(events, test_gaps, configured)
     kinds = [(run_kind(e, patterns), e) for e in events if e.get("type") == "test_run" and e.get("results") is None]
@@ -902,7 +904,8 @@ def recording_health(events, test_gaps, configured, patterns=(), root=None):
         background=sum(1 for kind, _ in kinds if kind == "background"),
         mentions=sum(1 for kind, _ in kinds if kind == "mention"),
         run_reasons=[[reason, count] for reason, count in sorted(reasons.items(), key=lambda i: (-i[1], i[0]))])
-    places = temp_roots(root) if root else []
+    if places is None:
+        places = temp_roots(root) if root else []
     written, temp = {}, set()
     for event in events:
         if event.get("type") == "write_outside" and isinstance(event.get("path"), str):
@@ -981,7 +984,7 @@ def clamp(root, since):
 
 
 def aggregate(root, since=None, until=None, by="week", with_prompts=False,
-              prompt_offset=0, prompt_limit=20, before_report=None):
+              prompt_offset=0, prompt_limit=20, before_report=None, temp_places=None):
     repo = Repo(root)
     data_dir = os.path.join(root, ".kiro", "kiroku", "data")
     since = clamp(root, since)
@@ -1237,7 +1240,7 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         "tool_failures_v12": finish(grouped_tools_v12.values()),   # 版11〜版12のレポートの検査だけに使う（as_version）
         "tool_failures_v10": finish(grouped_tools_v10.values()),   # 版10までのレポートの検査だけに使う（as_version）
         "no_match_exits": sum(row["no_match"] for row in periods.values()),
-        "health": recording_health(events, test_gaps, len(load_config(root)["tests"]), patterns, root),
+        "health": recording_health(events, test_gaps, len(load_config(root)["tests"]), patterns, root, temp_places),
         # 版11〜版12の健康診断と、テストの実行の数。版12までのレポートの検査だけに使う（as_version）。
         "health_v12": recording_health_v12(events, test_gaps, len(load_config(root)["tests"])),
         "test_runs_v12": dict(runs_v12),
@@ -2034,6 +2037,15 @@ def budget_snapshot(data):
             "guide": weight.get("guide") or STEERING_GUIDE_CHARS}
 
 
+def kept_temp_places(state, name):
+    """骨組みを作った時点の、一時フォルダの場所（temp_roots）の控え。無い、形が違うときは None（今の環境で数える）。"""
+    places = state.get("report_temp") if isinstance(state.get("report_temp"), dict) else {}
+    kept = places.get(name)
+    if not isinstance(kept, list) or not all(isinstance(place, str) for place in kept):
+        return None
+    return kept
+
+
 def kept_budget(state, name):
     """骨組みを作った時点の、常時読み込みの決まりの控え。無い、形が違うときは None。"""
     budgets = state.get("report_budget") if isinstance(state.get("report_budget"), dict) else {}
@@ -2131,6 +2143,10 @@ def new_report(root, data, with_debug=False):
         budgets = state.get("report_budget") if isinstance(state.get("report_budget"), dict) else {}
         budgets[chosen] = budget_now
         state["report_budget"] = budgets
+        # 一時フォルダの場所（版13から）。環境変数で変わるので、検査は、この控えで記録の健康診断を数え直す。
+        temps = state.get("report_temp") if isinstance(state.get("report_temp"), dict) else {}
+        temps[chosen] = temp_roots(root)
+        state["report_temp"] = temps
         if session:
             made[chosen] = session
             state["report_sessions"] = made
@@ -2204,10 +2220,12 @@ def main(argv=None):
             end = parse_bound(declared['until'], now) if declared['until'] else None
             name = os.path.basename(args.check_report)
             name = name[:-3] if name.endswith('.md') else name
-            data = aggregate(root, start, end, before_report=name)
+            data_dir = os.path.join(root, ".kiro", "kiroku", "data")
+            # 一時フォルダの場所は、骨組みを作った時点の控えで数える（環境変数で変わるため。版13から）
+            places = kept_temp_places(load_state(data_dir), name)
+            data = aggregate(root, start, end, before_report=name, temp_places=places)
             form = skeleton.version(body)
             data = as_version(data, form)   # 以前の版のレポートは、その版の検証値と骨組みで比べる
-            data_dir = os.path.join(root, ".kiro", "kiroku", "data")
             state = load_state(data_dir)
             kept = record_errors_at(data_dir, state, name)
             if kept is not None:   # 骨組みを作った後に増えた記録フックのエラーで、不一致にしない

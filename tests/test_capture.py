@@ -181,6 +181,25 @@ class CaptureTest(SkeletonBase):
         # wait で終わりを待つなら、裏ではない
         self.assertFalse(commands.background_test("pytest -q & wait", PATTERNS))
 
+    def test_the_header_counts_test_runs_as_the_breakdown_and_the_periods_do(self):
+        """冒頭の「テストの実行 N 件」は、内訳と期間の表の「テストの実行」と同じ数え方（裏で起動したテストは別に書く）。"""
+        self.turn(0)                                      # 取り込めた実行
+        self.turn(1, "nohup pytest -q > out.log 2>&1 &")   # 裏で起動したテスト
+        data = aggregate.aggregate(self.root)
+        self.assertEqual(diagnose.health_problems(data["health"]), ["裏で起動したテスト 1 件の結果を読んでいない"])
+        self.turn(2, RUNNER_RUN)                          # 結果を取り込めなかったテストの実行
+        data = aggregate.aggregate(self.root)
+        self.assertEqual(diagnose.health_problems(data["health"]),
+                         ["テストの結果を取り込めたのは、テストの実行 2 件のうち 1 件",
+                          "裏で起動したテスト 1 件の結果を読んでいない"])
+        self.assertEqual(sum(row["test_runs"] for row in data["periods"].values()), 2)
+        self.assertEqual(data["report_facts"]["test_runs"], 2)
+        lines = "\n".join(diagnose.health_lines(data["health"]))
+        self.assertIn("結果を取り込めたもの 1 件、結果不明 2 件。結果不明の内訳は、テストの実行 1 件", lines)
+        self.assertIn("- 記録の健康診断：テストの結果を取り込めたのは、テストの実行 2 件のうち 1 件。"
+                      "裏で起動したテスト 1 件の結果を読んでいない（下の「記録の健康診断」）",
+                      diagnose.health_summary(data["health"]))
+
     def test_an_old_record_of_an_ampersand_run_is_read_as_the_background(self):
         """更新の前の記録（文面だけの一致、report_stale）も、集約のときに裏の実行と決め直し、実行に数えない。"""
         moment = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)
@@ -264,6 +283,36 @@ class CaptureTest(SkeletonBase):
                       diagnose.health_lines(health))
         # リポジトリを置いた場所（ここでは /tmp の下）そのものは、一時フォルダとみなさない
         self.assertNotIn(os.path.normcase(os.path.dirname(self.root)), aggregate.temp_roots(self.root))
+
+    def test_the_check_uses_the_temp_folders_of_the_time_the_skeleton_was_made(self):
+        """一時フォルダの場所は、環境変数（TMPDIR など）で変わる。骨組みを作った環境と違う環境で検査しても、
+        スクリプトが書いた行は変わらない（骨組みを作った時点の場所を state に控え、検査はそれを使う）。"""
+        scratch = Path(os.path.realpath(tempfile.mkdtemp(prefix="kiroku-scratch-")))
+        elsewhere = Path(os.path.realpath(tempfile.mkdtemp(prefix="kiroku-elsewhere-")))
+        for place in (scratch, elsewhere):
+            self.addCleanup(shutil.rmtree, place, ignore_errors=True)
+        (scratch / "work.txt").write_text("x\n", encoding="utf-8")
+        self.hook({"hook_event_name": "PostToolUse", "tool_name": "fs_write",
+                   "tool_input": {"path": str(scratch / "work.txt")}})
+        with mock.patch.dict(os.environ, {"TMPDIR": str(scratch)}):
+            path, text = self.new_report()
+        self.assertIn("- 一時フォルダへの書き込み：1 ファイル。", text)
+        self.assertIn("- 記録の健康診断：記録の欠けは見つかっていない", text)
+        self.assertIn("- リポジトリの外のファイルへの書き込み：なし。", text)
+        self.assertIn(os.path.normcase(str(scratch)), self.state()["report_temp"][path.stem])
+        with mock.patch.dict(os.environ, {"TMPDIR": str(elsewhere)}):   # 検査は、別の一時フォルダの環境で
+            done = self.check(path, self.fill(text))
+        self.assertEqual(done.returncode, 0, done.stdout)
+        # 控えの無いレポート（この変更の前に作ったもの）は、検査のときの環境で数える（以前の動き）
+        kept = self.state()
+        del kept["report_temp"][path.stem]
+        (self.data / "state.json").write_text(json.dumps(kept), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"TMPDIR": str(elsewhere)}):
+            done = self.check(path, self.fill(text))
+        self.assertEqual(done.returncode, 1, done.stdout)
+        with mock.patch.dict(os.environ, {"TMPDIR": str(scratch)}):
+            done = self.check(path, self.fill(text))
+        self.assertEqual(done.returncode, 0, done.stdout)
 
     def test_doctor_tells_how_the_command_is_counted(self):
         def notes(command):

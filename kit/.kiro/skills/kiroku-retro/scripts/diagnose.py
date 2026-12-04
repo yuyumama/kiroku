@@ -815,16 +815,21 @@ HEALTH_INTRO = ("次は、スクリプトが記録から数えた、記録の欠
 def health_problems(health):
     """記録の健康診断で見つかった欠け（ふだんの言葉の短い句）。無ければ空。
 
-    版13から、結果を取り込めなかったテストの実行（裏で起動したものを含む）が1件でもあれば、取り込めた数を書く
-    （#39 の1）。しきい値は置かない。1件でも取り込めると欠けが無いように読めた（版12までの値には、この内訳が無い）。
+    版13から、結果を取り込めなかったテストの実行が1件でもあれば、取り込めた数を書く（#39 の1）。しきい値は
+    置かない。1件でも取り込めると欠けが無いように読めた（版12までの値には、この内訳が無い）。
+    「テストの実行」は、内訳と期間の表（検証値の test_runs）と同じく、裏で起動したテストを含まない。
+    裏で起動したテストは、結果を読まないので、別に書く。
     """
     tests = health["tests"]
     found = []
     if tests["blind"]:
         found.append("テストの結果を1件も取り込めていない")
-    elif tests.get("runs") or tests.get("background"):
-        found.append("テストの結果を取り込めたのは、テストの実行 %d 件のうち %d 件" % (
-            tests["taken"] + tests["runs"] + tests["background"], tests["taken"]))
+    else:
+        if tests.get("runs"):
+            found.append("テストの結果を取り込めたのは、テストの実行 %d 件のうち %d 件" % (
+                tests["taken"] + tests["runs"], tests["taken"]))
+        if tests.get("background"):
+            found.append("裏で起動したテスト %d 件の結果を読んでいない" % tests["background"])
     if health["outside"]["files"]:
         found.append("リポジトリの外のファイルへの書き込み（%d ファイル）を記録していない" % health["outside"]["files"])
     return found

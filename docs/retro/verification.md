@@ -1904,7 +1904,7 @@ Kiro CLI 3.5.0（V3）、Ubuntu 22.04.5 LTS、Python 3.10.12、kiroku `0943feb`�
 
 ## 2026-12-04 実機での確認（CLI 3.8.1、`592550b`。D43〜D45、`0651c44` からの更新）
 
-利用者の端末の AI が、[real-machine-checks.md](real-machine-checks.md) の「モノレポのテストの結果の確認」の手順で確かめた。デモ（家計簿）を2つコピーして `packages/a`・`packages/b` にしたモノレポで、`report` は `packages/*/reports/junit.xml`。対象は [monorepo-tests-design.md](monorepo-tests-design.md) の変更（#39 の項目3と8）。
+利用者の端末の AI が、[real-machine-checks.md](real-machine-checks.md) の「モノレポのテストの結果の確認」の手順で確かめた。デモ（家計簿）を2つコピーして `packages/a`・`packages/b` にしたモノレポで、`report` は `packages/*/reports/junit.xml`。対象は [monorepo-tests-design.md](monorepo-tests-design.md) の変更（#39 の項目3と、項目8の判定の順）。
 
 ### 環境
 

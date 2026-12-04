@@ -732,5 +732,5 @@ python3 -m unittest discover -s tests -v
 サンプルは `examples/demo/` です。ハーネス（steering、hooks、skill、agent）を備えた家計簿の CLI で、本番に近い振り返りを試せます。手順と、仕込んである不備は [demo-scenario.md](demo-scenario.md) にあります。
 繰り返しの指摘、一時的な依頼、既存規則との重複、再振り返りなどの [拡張ケース](demo-cases.md) では、実行・集計・提案の意味を分けて判定します。
 製品での確認手順は [evaluation.md](evaluation.md) にあります。
-デモの使い捨てのコピーで Kiro を動かす実機での確認の手順は [real-machine-checks.md](real-machine-checks.md) にあります。骨組みの版13の変更（テストの結果の読み分け、振り返りの手順と表示、承認からの許可の候補）で未検証のものは、その「版13の確認（D48〜D60）」で確かめます。
+デモの使い捨てのコピーで Kiro を動かす実機での確認の手順は [real-machine-checks.md](real-machine-checks.md) にあります。骨組みの版13の変更（テストの結果の読み分け、振り返りの手順と表示、承認からの許可の候補）で未検証のものは、その「版13の確認（D48〜D60）」で確かめます。直した後に実機で見ていない D32（見送った項目を聞かない）、D33（許可の案の対象の型）、D40（案の対象の型）も、同じ回で確かめ直します。
 過去の CLI 実測は [verification.md](verification.md) に記録されています。

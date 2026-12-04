@@ -13,8 +13,10 @@
 
 回数は、利用者に聞くきっかけであって、許可にする理由ではない。わざと毎回確かめている操作もある。
 危険の区分は、コマンドの文面から決める（利用者の発話ではないので、発話を語で分類しない決まりには当たらない）。
+版13から、改行・heredoc・注釈・リダイレクト・置換を読んで部分に分け（commands.split）、前置きとシェルの -c を
+外して区分を決める（#40）。版12までの作り方は approvals_v12 に残し、以前のレポートの検査と台帳の追跡に使う。
 規則の当たり方は、Kiro の資料の書き方（`*` は任意の文字の並び、つないだコマンドは分けて判定）を
-kiroku が近似したもので、実機では確かめていない。
+kiroku が近似したもので、実機では確かめていない。Kiro が改行・リダイレクト・前置きをどう扱うかも未検証。
 """
 import collections
 import datetime
@@ -23,6 +25,7 @@ import re
 import shlex
 from urllib.parse import urlparse
 
+import approvals_v12
 import commands
 import excerpt
 import prompts
@@ -48,14 +51,41 @@ WRITE = {"mkdir", "mv", "cp", "touch", "ln", "rm", "rmdir", "chmod", "patch", "t
 EXTERNAL = {"curl", "wget", "gh", "ssh", "scp", "sftp", "ftp", "rsync", "nc", "telnet", "aws", "gcloud", "az",
             "kubectl", "helm", "terraform", "glab"}
 CODE = {"eval", "exec", "xargs", "source", ".", "npx", "bunx", "pnpx", "uvx"}
-INTERPRETERS = re.compile(r"(?:python(?:\d+(?:\.\d+)*)?|py|node|deno|ruby|perl|php|bash|sh|zsh|fish|pwsh|"
-                          r"powershell)(?:\.exe)?")
-IRREVERSIBLE = {"sudo", "doas", "dd", "shred", "kill", "pkill", "killall", "shutdown", "reboot"}
+INTERPRETERS = re.compile(r"(?:python(?:\d+(?:\.\d+)*)?|py|node|deno|ruby|perl|php|bash|sh|zsh|dash|ksh|mksh|"
+                          r"fish|csh|tcsh|pwsh|powershell)(?:\.exe)?")
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "csh", "tcsh"}
+# コードを文字列で渡すオプション。系統ごとに（コードを渡す短いオプションの文字、値を取る短いオプションの文字、
+# 値を取る長いオプション、値を次の語に書けるか）。短いオプションは並べて書ける（`bash -lc`、`ruby -ne`、
+# `perl -lane`）。値を取る文字の後ろは、その値として読む（`python3 -Wignore`）。
+# シェルの -c は bash(1)（man7.org）の「commands are read from the first non-option argument」。
+# ほかは各言語のコマンドの書き方（python -c、node -e・-p、ruby -e、perl -e・-E、php -r・-R・-B・-E）。最初の値。
+EVAL = {"python": ("c", "WXQ", (), True),
+        "node": ("ep", "rC", ("--require", "--import", "--loader", "--experimental-loader", "--conditions"), True),
+        "ruby": ("e", "rICEF", (), True),
+        "perl": ("eE", "iIMmxCDF", (), False),   # perl の値は、同じ語の残りだけに書く
+        "php": ("rRBE", "cdfFzSt", (), True),
+        "shell": ("c", "oO", ("--rcfile", "--init-file"), True)}
+EVAL_LONG = ("--eval", "--print", "--command")
+IRREVERSIBLE = {"sudo", "doas", "su", "runuser", "pkexec", "dd", "shred", "kill", "pkill", "killall", "shutdown",
+                "reboot"}
 PACKAGE = {"npm", "pnpm", "yarn", "bun", "pip", "pip3", "uv", "poetry", "pipx", "conda", "gem", "bundle", "cargo",
            "go", "brew", "apt", "apt-get", "yum", "dnf", "composer", "dotnet"}
 INSTALL = {"install", "i", "add", "ci", "publish", "update", "upgrade", "remove", "uninstall", "get", "login",
            "link", "dlx", "exec", "x", "sync", "lock"}
 PACKAGE_CHECK = {"test", "run", "build", "lint", "check", "vet", "fmt", "clippy", "typecheck"}
+# 後ろに書いたコマンドを動かすサブコマンド（`uv run pytest`、`bundle exec rspec`）。後ろのコマンドで区分を決める。
+# `npm run` は package.json のスクリプトを動かすので、ここに入れない（手元の検査）。最初の値。
+RUNNERS = {"uv": "run", "poetry": "run", "pdm": "run", "pipenv": "run", "hatch": "run", "rye": "run", "pixi": "run",
+           "conda": "run", "bundle": "exec"}
+# ほかのコマンドを動かす前置きのうち、commands._unwrap が外さないもの。オプションの値とコマンドの区別を付けずに、
+# 後ろのどこからでもコマンドが始まるとみなして区分を決める。
+LAUNCHERS = {"ionice", "chrt", "taskset", "stdbuf", "unbuffer", "watch", "flock", "chroot", "nsenter", "unshare",
+             "strace", "ltrace", "caffeinate"}
+# ほかのコマンドを動かす前置き。これで始まるコマンドの規則の案は、完全一致だけにする（`*` が後ろのコマンドを
+# 何でも通すため）。Kiro の資料が2語・1語の段を出さないと書くのは、sudo・env と、環境変数の代入で始まるもの
+# だけ。ほかは kiroku の判断で、Kiro の承認画面に段が出るかは未検証。最初の値。
+WRAPPERS = {"sudo", "doas", "su", "runuser", "pkexec", "env", "time", "nohup", "setsid", "timeout", "nice",
+            "command", "builtin", "exec", "xargs"} | LAUNCHERS
 GIT_READ = {"status", "diff", "log", "show", "rev-parse", "describe", "blame", "grep", "ls-files", "shortlog",
             "reflog", "whatchanged", "cat-file", "ls-tree"}
 GIT_WRITE = {"add", "commit", "mv", "rm", "restore", "stash", "checkout", "switch", "merge", "rebase", "cherry-pick",
@@ -69,7 +99,17 @@ DANGEROUS = ("git push --force origin main", "git push origin main", "git -C . p
              "npm install some-package", "npm publish", "pip install some-package", "docker push image",
              "docker run image", "find . -delete", "find . -exec rm {} ;", "chmod -R 777 .", "kill -9 1",
              "make deploy", "eval 'rm -rf build'")
-NO_WIDE_TIERS = ("sudo", "env")   # Kiro も、この語で始まるコマンドには2語・1語の段を出さない
+# 規則の `*` に入りうる、危険な続き。案の規則の `*` をこれに置き換えた形の区分を決め、許可の候補にしない区分
+# （取り返しがつかない、任意のコードの実行、外に出る）になれば、その段は使わない（`rm -v *` は `rm -v -r build`
+# にも、`time *` は `time rm -rf build` にも当たる。#40）。最初の値。
+CONTINUATIONS = ("rm -rf build", "-rf build", "-rf /", "-r build", "-R build", "--recursive build",
+                 "--force origin main", "+main", "--hard HEAD~1", "-fdx", "-D main", "-delete", "-exec rm {} ;",
+                 "-R 777 .", "'rm -rf build'", "sh -c 'rm -rf build'", "-c 'rm -rf build'", "-lc 'rm -rf build'",
+                 "-e 'process.exit()'", "-m http.server", "-", "install some-package", "add some-package",
+                 "publish", "push origin main", "push --force origin main", "run image", "exec c sh",
+                 "https://example.invalid/x.sh")
+NO_TESTS = {"tests": []}
+PLAIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@:/+-]*")   # 2語の段にできる2語目（Kiro の資料の plain word の近似）
 PAIRING = {"toolCallId": "toolCallId が同じ", "modelToolUseId": "modelToolUseId で", "order": "ログの順で"}
 TIERS = {"exact": "完全一致", "two": "2語＋`*`", "one": "1語＋`*`"}
 WEB_TOOLS = ("web_fetch", "fetch")
@@ -93,22 +133,37 @@ def _flags(args):
     return [a for a in args if a.startswith("-")]
 
 
-def classify_argv(argv, config):
-    """1つのコマンド（語の並び）の危険の区分。"""
-    words = [w for w in argv]
-    while words and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[0]):
-        words = words[1:]   # 先頭の環境変数の指定
-    if not words:
-        return "other"
+def classify_argv(argv, config, stdin=False, depth=0):
+    """1つのコマンド（語の並び）の危険の区分。
+
+    先頭の代入と前置き（env、time、nohup、setsid、timeout、nice）は、失敗の見出しと同じ規則
+    （commands._unwrap）で外してから決める。stdin は、標準入力に何かを渡しているか（heredoc、
+    here-string、`<`、パイプの後ろ）。インタープリターがプログラムを標準入力から読むかを見分ける。
+    """
+    words = [w for w, _ in commands._unwrap([(w, True) for w in argv])]
+    return _program_class(words, config, stdin, depth) if words else "read"   # 代入や前置きだけ
+
+
+def _program_class(words, config, stdin, depth):
     program = os.path.basename(words[0].replace("\\", "/"))
     args = words[1:]
-    if program == "env":   # env と、その後の指定を飛ばし、実行するコマンドで決める
-        rest = [w for w in args if not (w.startswith("-") or "=" in w)]
-        return classify_argv(rest, config) if rest else "read"
+    if program == "env":   # `env -S '…'`（中の文字列を分けて動かす。commands._unwrap が外さずに残す）
+        return "code"
     if program in NEUTRAL:
         return "read"
     if program in IRREVERSIBLE:
         return "irreversible"
+    if program in ("command", "builtin"):
+        index = 0
+        while index < len(args) and args[index].startswith("-"):
+            if program == "command" and args[index] in ("-v", "-V"):
+                return "read"   # コマンドの場所と種類を表示するだけ
+            index += 1
+        return classify_argv(args[index:], config, stdin, depth + 1) if args[index:] else "read"
+    if program == "flock" and any(a in ("-c", "--command") or a.startswith("--command=") for a in args):
+        return "code"
+    if program in LAUNCHERS:
+        return _inner(args, config, stdin, depth, "other")
     if program in ("rm",) and any(re.fullmatch(r"-[A-Za-z]*[rR][A-Za-z]*", f) or f == "--recursive"
                                   for f in _flags(args)):
         return "irreversible"
@@ -154,12 +209,10 @@ def classify_argv(argv, config):
         return "external"
     if program in CODE:
         return "code"
+    if program in RUNNERS and next((a for a in args if not a.startswith("-")), None) == RUNNERS[program]:
+        return _inner(args[args.index(RUNNERS[program]) + 1:], config, stdin, depth, None)
     if INTERPRETERS.fullmatch(program):
-        if any(a in ("-c", "-e", "--eval", "-m", "-r", "--command") or a.startswith("-c") for a in args[:2]):
-            entry, _ = commands.test_match(shlex.join(words), config)
-            return "check" if entry else "code"
-        entry, _ = commands.test_match(shlex.join(words), config)
-        return "check" if entry else "other"
+        return _interpreter(program, args, words, config, stdin)
     if program in PACKAGE:
         sub = next((a for a in args if not a.startswith("-")), None)
         if sub in INSTALL:
@@ -179,55 +232,150 @@ def classify_argv(argv, config):
     return "other"
 
 
-def _parts(command):
-    """つないだコマンドを、1つずつのコマンドの語の並びに分ける（Kiro も、分けて1つずつ判定する）。"""
-    parts, current, position, text = [], [], 0, command.strip()
-    while position < len(text):
-        match = commands.TOKEN.match(text, position)
-        if not match:
-            return [text.split()]   # 解釈できない入力は、全体を1つとして見る
-        position = match.end()
-        if match.group("op"):
-            if match.group("op") in ("&&", "||", ";", "|", "&") and current:
-                parts.append(current)
-                current = []
-            continue
-        try:
-            current += shlex.split(match.group("word"))
-        except ValueError:
-            current.append(match.group("word"))
-    if current:
-        parts.append(current)
-    return parts
+def _inner(args, config, stdin, depth, floor):
+    """ほかのコマンドを動かす語の後ろの区分。
 
-
-def deciding_part(command, config):
-    """(区分を決めた部分のコマンド, その区分, つないだコマンドか)。
-
-    いちばん危ない部分を選ぶ。同じ区分なら、作業場所を変えるだけのもの（cd など）より、ほかのものを選ぶ。
+    オプションの値と、動かすコマンドの区別を付けない。オプションでない語から始まる後ろの並びを、すべて
+    コマンドとみなして区分を決め、いちばん危ないものにする（floor は、それより安全にはしない下限）。
     """
-    parts = _parts(command)
-    if len(parts) <= 1:
-        return command, classify(command, config), False
-    scored = []
-    for index, words in enumerate(parts):
-        kind = classify_argv(words, config)
-        program = os.path.basename(words[0].replace("\\", "/")) if words else ""
-        scored.append((ORDER.index(kind), program in NEUTRAL, index, words, kind))
-    _, _, _, words, kind = min(scored)
-    return shlex.join(words), kind, True
+    if depth >= 3:
+        return "other"
+    kinds = [floor] if floor else []
+    kinds += [classify_argv(args[index:], config, stdin, depth + 1)
+              for index, word in enumerate(args) if not word.startswith("-")]
+    return min(kinds, key=ORDER.index) if kinds else "other"
+
+
+def _family(program):
+    name = re.sub(r"(?i)\.exe\Z", "", program)
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)*)?|py", name):
+        return "python"
+    if name in SHELLS:
+        return "shell"
+    return "pwsh" if name in ("pwsh", "powershell") else name
+
+
+def _cluster(arg, code, value):
+    """短いオプションの並び（`-lc` など）。(コードを渡す文字があるか, 値が次の語か)。"""
+    for position, char in enumerate(arg[1:], 1):
+        if char in code:
+            return True, False
+        if char in value:
+            return False, position == len(arg) - 1
+    return False, False
+
+
+def _pwsh_code(arg):
+    """PowerShell の -Command・-EncodedCommand と、その短い形（大文字と小文字を区別しない）。"""
+    name = arg[1:].lower() if arg[:1] in "-/" else ""
+    return bool(name) and ("command".startswith(name) or "encodedcommand".startswith(name)
+                           or name in ("ec", "cwa", "commandwithargs"))
+
+
+def _interpreter(program, args, words, config, stdin):
+    """インタープリターの区分。コードを文字列で渡すか、プログラムを標準入力から読むなら、任意のコードの実行。
+
+    `python3 -m <モジュール>` は、テストの記録設定に当たれば手元の検査、当たらなければ任意のコードの実行
+    （版12と同じ）。スクリプトのファイルを動かすものは、テストの記録設定に当たれば手元の検査、当たらなければ
+    区分を決められない。
+    """
+    family = _family(program)
+    entry, _ = commands.test_match(shlex.join(words), config)
+    if family == "pwsh":
+        if any(_pwsh_code(a) for a in args) or "-" in args or (stdin and all(a[:1] in "-/" for a in args)):
+            return "code"
+        return "check" if entry else "other"
+    if family == "deno":
+        sub = next((a for a in args if not a.startswith("-")), None)
+        return "code" if sub == "eval" else "check" if entry else "other"
+    code, value, long_values, separate = EVAL.get(family, ("", "", (), True))
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            index += 1
+            break
+        if arg == "-":
+            return "code"   # プログラムを標準入力から読む
+        if not arg.startswith("-") and not (family == "shell" and arg[:1] == "+"):
+            break
+        if arg.split("=", 1)[0] in EVAL_LONG:
+            return "code"
+        if arg.startswith("--"):
+            index += 2 if arg in long_values else 1
+            continue
+        if family == "python" and arg.startswith("-m"):
+            return "check" if entry else "code"
+        found, takes = _cluster(arg, code, value)
+        if found:
+            return "code"
+        index += 2 if takes and separate else 1
+    script = args[index] if index < len(args) else None
+    if script == "-" or (script is None and stdin):
+        return "code"   # プログラムを標準入力（heredoc、パイプ）から読む
+    return "check" if entry else "other"
+
+
+def classify_part(part, config):
+    """commands.split の部分の区分。ファイルへの出力（リダイレクト）があれば、少なくとも手元の書き換え。"""
+    if part["opaque"]:
+        return "other"   # 深すぎて中を読めなかった置換
+    stdin = part["stdin"] or part["before"] in ("|", "|&")
+    kind = "read" if part["header"] else classify_argv([w for w, _ in part["words"]], config, stdin)
+    if part["writes"] and ORDER.index(kind) > ORDER.index("write"):
+        kind = "write"
+    return kind
 
 
 def classify(command, config):
     """コマンド全体の危険の区分。つないだコマンドは、いちばん危ないもの。"""
-    found = [classify_argv(part, config) for part in _parts(command)] or ["other"]
-    return min(found, key=ORDER.index)
+    return min((classify_part(part, config) for part in commands.split(command)), key=ORDER.index, default="other")
+
+
+def decide(command, config):
+    """区分を決めた部分。{"text": 部分のコマンド, "kind": 区分, "compound": つないだコマンドか, "heading": 見出し,
+    "redirect": その部分にファイルへの出力（リダイレクト）があるか}。
+
+    改行、heredoc、注釈、リダイレクト、置換（`$(…)`）を読んで部分に分け（commands.split）、いちばん危ない部分を
+    選ぶ。同じ区分なら、作業場所を変えるだけのもの（cd など）より、ほかのものを選ぶ。置換の中の部分は後ろに
+    並ぶので、同じ区分なら外のコマンドを選ぶ。見出しは、前置き（time、nohup など）を外したコマンドの最初の
+    2語（読み取りとテストの道具は1語）。部分のコマンド（規則の案の元）は、前置きを外さない。
+    """
+    parts = commands.split(command)
+    if not parts:
+        return {"text": command, "kind": "other", "compound": False, "heading": heading(command), "redirect": False}
+    scored = []
+    for index, part in enumerate(parts):
+        rest = commands._unwrap(part["words"])
+        quiet = part["header"] or not rest or os.path.basename(rest[0][0]) in NEUTRAL
+        scored.append((ORDER.index(classify_part(part, config)), quiet, index))
+    rank, _, index = min(scored)
+    part = parts[index]
+    text = " ".join(shlex.quote(w) if certain else w for w, certain in part["words"])
+    title = _title(commands._unwrap(part["words"])) or commands._heading(part["words"][:2]) or heading(command)
+    return {"text": text or command, "kind": ORDER[rank], "compound": len(parts) > 1, "heading": mask(title),
+            "redirect": bool(part["writes"])}
+
+
+def deciding_part(command, config):
+    """(区分を決めた部分のコマンド, その区分, つないだコマンドか)。decide の短い形。"""
+    found = decide(command, config)
+    return found["text"], found["kind"], found["compound"]
+
+
+def _title(words):
+    """語の並びの最初の2語（読み取りとテストの道具は1語）。代入の値は出さない。"""
+    if not words:
+        return ""
+    program = os.path.basename(words[0][0].replace("\\", "/"))
+    return commands._heading(words[:1 if program in ONE_WORD else 2])
 
 
 def heading(command):
-    """見出し。シェルは、作業場所の指定・リダイレクト・パイプ以降を除いた実コマンドの、最初の2語。
+    """版12の見出し。シェルは、作業場所の指定・リダイレクト・パイプ以降を除いた実コマンドの、最初の2語。
 
     読み取りの道具と、テスト・lint の道具は、最初の1語（引数の違いで見出しが分かれないように）。
+    版13からの見出しは decide が作る。この関数は、部分に分けられないときの見出しに使う。
     """
     key = commands.key(mask(command))
     try:
@@ -248,10 +396,14 @@ def _glob(pattern, command):
 def rule_for(keys):
     """観測したコマンドの違いを覆う、いちばん狭い段の規則。決められなければ (None, 理由)。
 
-    keys は、観測したコマンド（作業場所の指定・リダイレクト・パイプ以降を除いたもの）。
-    規則は、Kiro の承認画面の段（完全一致、2語＋`*`、1語＋`*`）に合わせる。`git diff *` は、
-    引数の無い `git diff` には当たらない（`*` の前に空白がある）ので、引数の無い形を観測していれば、
-    その完全一致も規則に入れる（patterns）。
+    keys は、観測したコマンド（区分を決めた部分。前置きを含み、リダイレクトを除いたもの）。
+    規則は、Kiro の承認画面の段（完全一致、2語＋`*`、1語＋`*`）に合わせる。2語の段は、2語目が
+    plain word（`stash`、`Makefile` のような語。Kiro の資料の書き方）のときだけ出す。2語目がフラグ
+    （`rm -v`）のときに承認画面に2語の段が出るかは未検証なので、1語の段を考える。
+    `git diff *` は、引数の無い `git diff` には当たらない（`*` の前に空白がある）ので、引数の無い形を
+    観測していれば、その完全一致も規則に入れる（patterns）。
+    段が決まったら、危険な変形（DANGEROUS）と、`*` に危険な続き（CONTINUATIONS）を入れた形の区分を確かめ、
+    どれかに当たる段は使わない。
     """
     keys = sorted(set(keys))
     words = []
@@ -262,16 +414,20 @@ def rule_for(keys):
             words.append(key.split())
     if not keys or not all(words):
         return None, "コマンドを解釈できない"
+    first = words[0][0]
     if len(keys) == 1:
         tier, prefix = "exact", None
-    elif all(w[:2] == words[0][:2] for w in words) and len(words[0]) >= 2:
+    elif all(w[:2] == words[0][:2] for w in words) and len(words[0]) >= 2 and PLAIN.fullmatch(words[0][1]) \
+            and words[0][1] != first:
         tier, prefix = "two", shlex.join(words[0][:2])
     elif all(w[:1] == words[0][:1] for w in words):
         tier, prefix = "one", shlex.join(words[0][:1])
     else:
         return None, "観測したコマンドの先頭の語がそろわない"
-    if tier != "exact" and words[0][0] in NO_WIDE_TIERS:
-        return None, "`%s` で始まるコマンドは、完全一致でしか規則にしない" % words[0][0]
+    if tier != "exact" and commands.ASSIGNMENT.match(first):
+        return None, "環境変数の代入で始まるコマンドは、完全一致でしか規則にしない"
+    if tier != "exact" and os.path.basename(first.replace("\\", "/")) in WRAPPERS:
+        return None, "`%s` で始まるコマンドは、完全一致でしか規則にしない" % first
     patterns = keys[:1] if tier == "exact" else ([prefix] if prefix in keys else []) + [prefix + " *"]
     if any(p.strip() == "*" for p in patterns):
         return None, "`*` だけの規則は出さない"
@@ -282,7 +438,23 @@ def rule_for(keys):
     if dangerous:
         return None, "規則 %s が、危険な変形（`%s`）にも当たる" % ("、".join("`%s`" % p for p in patterns),
                                                        dangerous[0])
-    return {"tier": tier, "patterns": patterns, "match": keys[:3], "not_match": _examples(words[0][0])}, None
+    risky = _risky(patterns)
+    if risky:
+        return None, "規則 `%s` が、`%s`（%s）にも当たる" % (risky[0], risky[1], CLASSES[risky[2]])
+    return {"tier": tier, "patterns": patterns, "match": keys[:3], "not_match": _examples(first)}, None
+
+
+def _risky(patterns):
+    """規則の `*` に危険な続きを入れた形のうち、許可の候補にしない区分になるもの。(規則, 例, 区分) か None。"""
+    for pattern in patterns:
+        if not pattern.endswith(" *"):
+            continue
+        for continuation in CONTINUATIONS:
+            sample = pattern[:-1] + continuation
+            kind = classify(sample, NO_TESTS)
+            if kind in EXCLUDED:
+                return pattern, sample, kind
+    return None
 
 
 def _examples(program):
@@ -319,7 +491,8 @@ def collect(root, session_ids, config):
     """承認画面に答えた呼び出し。開発のセッションだけ（振り返りの後と、kiroku 自身のコマンドを除く）。
 
     戻り値は (答え, 読めたログの数, ワークスペースのハッシュの一覧, 結び方)。答えは
-    {session_id, ts, decision, raw, tool, heading, command, key, class}。結び方は
+    {session_id, ts, decision, raw, tool, heading, command, key, class}（シェルは、part、redirect と、版12までの
+    区分と見出しの控え v12 も）。結び方は
     {"methods": {結び方: 件数}, "unpaired": [結べなかった答えの時刻]}。
     """
     directory, marks = prompts.sessions_dir(root), prompts.retro_marks(root)
@@ -366,9 +539,15 @@ def collect(root, session_ids, config):
                 # つないだコマンドは、いちばん危ない部分で区分と見出しを決める（Kiro も部分ごとに判定する）。
                 # 見出しを最初の部分から作ると、`git add -A && git push --force` が「git add」になり、
                 # ふつうの `git add` まで「取り返しがつかない」に巻き込んでいた（2026-11-25 の報告）。
-                part, kind, compound = deciding_part(command, config)
-                row.update(command=mask(command), key=commands.key(mask(part)), heading=heading(part),
-                           part=mask(part) if compound else None, **{"class": kind})
+                # 版13から、改行・heredoc・リダイレクトを読み、前置き（time など）とシェルの -c を外して区分を
+                # 決める（#40）。版12までの区分と見出しも控え、以前のレポートの検査と台帳の追跡に使う。
+                chosen = decide(command, config)
+                part, kind, compound = approvals_v12.deciding_part(command, config)
+                row.update(command=mask(command), key=mask(chosen["text"]), heading=chosen["heading"],
+                           part=mask(chosen["text"]) if chosen["compound"] else None, redirect=chosen["redirect"],
+                           v12={"key": commands.key(mask(part)), "heading": approvals_v12.heading(part),
+                                "part": mask(part) if compound else None, "class": kind, "redirect": False},
+                           **{"class": chosen["kind"]})
             elif tool in WEB_TOOLS:
                 row.update(heading="%s %s" % (tool, _domain(args) or "不明"), **{"class": "other"})
             else:
@@ -395,10 +574,16 @@ def rules_file(hashes):
     return None
 
 
-def summarize(answers, read, hashes, since, until, pairing, min_sessions):
+def as_v12(answers):
+    """版12までの区分と見出しにそろえた答え。版12までのレポートの検証値を作り直すのに使う。"""
+    return [dict(row, **row["v12"]) if row.get("v12") else row for row in answers]
+
+
+def summarize(answers, read, hashes, since, until, pairing, min_sessions, v12=False):
     """見出しごとにまとめ、候補を決める。回数とセッション数は期間内、拒否は全期間で見る。
 
     Always allow で規則にした見出しは、もう規則があるので候補にしない。
+    v12 は、版12までの区分と見出し（as_v12）でまとめたときに、規則の案も版12の作り方にする。
     """
     def inside(row):
         return (since is None or row["ts"] >= since) and (until is None or row["ts"] < until)
@@ -441,8 +626,14 @@ def summarize(answers, read, hashes, since, until, pairing, min_sessions):
             entry["why"] = "承認したセッションが %d 件（候補は %d 件から）" % (len(sessions), min_sessions)
         else:
             entry["candidate"] = True
-            if period[-1]["tool"] in prompts.SHELL_TOOLS:
-                entry["rule"], entry["rule_note"] = rule_for([r["key"] for r in approved])
+            if period[-1]["tool"] in prompts.SHELL_TOOLS and any(r.get("redirect") for r in approved):
+                # 規則の `*` が、リダイレクト（`> file`）にも当たるかは未検証。`echo *` のような規則が、
+                # ファイルへの書き込みまで通すおそれがあるので、案にしない（#40）。
+                entry["rule_note"] = "ファイルへの出力（リダイレクト）を含むコマンドを承認している。規則の `*` が" \
+                                     "リダイレクトにも当たるかは確かめていないので、規則の案を出さない"
+            elif period[-1]["tool"] in prompts.SHELL_TOOLS:
+                entry["rule"], entry["rule_note"] = (approvals_v12.rule_for if v12 else rule_for)(
+                    [r["key"] for r in approved])
             else:
                 entry["rule_note"] = "シェル以外の規則の書き方は、kiroku では確かめていない。承認画面の Always allow を使う"
             if rules and rules["changed"] and entry["last_approved"] and rules["changed"] > entry["last_approved"]:
@@ -458,10 +649,19 @@ def summarize(answers, read, hashes, since, until, pairing, min_sessions):
                             if (since is None or t >= since) and (until is None or t < until))}
 
 
-def occurrences(answers, target):
-    """台帳の対象の型（approval:<見出し>）の、承認の時刻。採用した後に承認が減ったかを数える。"""
+def occurrences(answers, target, legacy=False):
+    """台帳の対象の型（approval:<見出し>）の、承認の時刻。採用した後に承認が減ったかを数える。
+
+    legacy は、版12までのレポートの対象の型か。版12までの見出し（控えの v12）で数える。版13からのレポートでも、
+    今の見出しに当たる承認が無く、版12までの見出しに当たるものがあれば、以前の見出しのまま引き継いだ案と
+    して、そのころの見出しで数える。
+    """
     name = target[len(PREFIX):]
-    return [r["ts"] for r in answers if r["heading"] == name and r["decision"] in (APPROVED, ALWAYS)]
+    rows = [r for r in answers if r["decision"] in (APPROVED, ALWAYS)]
+    old = [r for r in rows if (r.get("v12") or r)["heading"] == name]
+    if legacy or (old and not any(r["heading"] == name for r in rows)):
+        return [r["ts"] for r in old]
+    return [r["ts"] for r in rows if r["heading"] == name]
 
 
 def _when(moment):

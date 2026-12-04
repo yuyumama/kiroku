@@ -21,7 +21,7 @@ import notes
 import prompts
 import reads
 import skeleton
-from ledger import HEADING as PROPOSAL_HEADING
+from ledger import HEADING as PROPOSAL_HEADING, TARGET
 from record import mask
 
 HEADING = skeleton.QUESTION_HEADING
@@ -189,6 +189,39 @@ def validate(root, text, known, limit):
                           "発話の全体を写します。" % (name, quote[:60], notes.MIN_QUOTE_CHARS))
     notices = ["利用者に確かめたことの引用は照合できませんでした（%s）。" % log] if quoted and isinstance(log, str) else []
     return errors, notices
+
+
+def consent(text):
+    """許可の案（対象の型が `approval:…`）に、利用者の答えがあるか（版13から）。不一致の一覧を返す。
+
+    許可の候補は、利用者が「自動で通してよい」と答えたときだけ案にする（SKILL.md 手順6）。未回答のまま、
+    見立てで案にしない（#40）。答えの中身は判定しない（語で分類しない）。手がかりにその `approval:…` を
+    書いた質問があり、回答が「未回答」でなく、答えの出どころ（引用（回答））が書かれていることを確かめる。
+    引用が利用者の発話に実在するかは、validate が確かめる。
+    """
+    body = section(text)
+    answered = set()
+    for question in parse(body) if body is not None else []:
+        fields = question["fields"]
+        answer = fields.get("回答") or ""
+        if answer and not answer.startswith(UNANSWERED) and fields.get("引用（回答）"):
+            answered |= set(re.findall(r"`(approval:[^`]+)`", fields.get("手がかり") or ""))
+    errors, number = [], None
+    for line in text.splitlines():
+        heading = PROPOSAL_HEADING.match(line)
+        if heading:
+            number = heading.group(1)
+            continue
+        if line.startswith("#"):
+            number = None
+            continue
+        target = TARGET.search(line) if number else None
+        name = target.group(1).strip() if target else ""
+        if name.startswith("approval:") and name not in answered:
+            errors.append("%s：許可の案（対象の型 `%s`）には、利用者が答えた質問（手がかりに `%s`、回答と"
+                          "引用（回答））が要ります。未回答や「わからない」なら、案にせず様子見に書きます。"
+                          % (number, name, name))
+    return errors
 
 
 def previous(root, before=None):

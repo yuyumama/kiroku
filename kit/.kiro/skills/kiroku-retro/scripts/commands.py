@@ -229,6 +229,267 @@ def _program(words):
     return os.path.basename(words[0][0]) if words and words[0][1] else None
 
 
+# 実行される1つずつのコマンドへの分け方（split）。承認の区分（approvals）に使う。実行はしない。
+# 決まりは bash(1)（man7.org、2026-12 に確認）と、手元の bash 5.2 で確かめた：
+#   - 改行は `;` と同じくコマンドを区切る。引用の外の `\` と改行は、行の続き（一重引用符の中では続きにならない）。
+#   - 語の頭の `#` から行末までは注釈。語の途中の `#`（`a#b`）は注釈ではない。
+#   - `<<WORD`・`<<-WORD` の中身は、その行の次の行から、WORD だけの行まで。`<<-` は行頭のタブを除いて比べる。
+#     WORD は引用を外して比べる（`<<'EOF'`、`<<"E"F`）。1行に2つあれば、順に読む。中身はコマンドとして読まない。
+#   - `<<<WORD` と `< FILE` は標準入力に渡す。`>`、`>>`、`>|`、`&>`、`&>>`、`<>`、`>&FILE` はファイルに書く。
+#     数字や `-` に向けた `>&`（`2>&1`）は、ファイル記述子の付け替えで、ファイルには書かない。
+#   - `$(…)`、`` `…` ``、`<(…)`、`>(…)` の中は、別のコマンドとして実行される。
+# Kiro の資料（Permissions）は、つないだコマンドを `;`、`&&`、`||`、`|` で分けると書く。改行、リダイレクト、
+# heredoc、置換を Kiro がどう扱うかは書かれていない（未検証）。
+SPLIT_OPERATORS = ('&>>', '<<<', '<<-', ';;&', '&&', '||', ';;', ';&', '|&', '<<', '>>', '&>', '>&', '<&', '>|',
+                   '<>', ';', '&', '|', '<', '>', '(', ')')
+REDIRECTS = {'&>>', '<<<', '<<-', '<<', '>>', '&>', '>&', '<&', '>|', '<>', '<', '>'}
+DEVICES = re.compile(r'/dev/(?:null|stdout|stderr|tty|fd/\d+)\Z')
+FD = re.compile(r'\d+|\{[A-Za-z_][A-Za-z0-9_]*\}')
+RESERVED = {'!', '{', '}', 'if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', 'esac'}
+HEADERS = {'for', 'select', 'case', 'function'}   # コマンドを動かさない、構文の頭
+MAX_DEPTH = 8   # 置換の入れ子を読む深さ。これより深い置換は、中を読まずに「解釈できない」とする
+
+
+def split(text):
+    """シェル入力を、実行される1つずつのコマンドに分ける。
+
+    戻り値は、部分の一覧。部分は {"words": [(語, 確かな語か)], "writes": [書き込む先], "stdin": 標準入力に
+    何かを渡すか（heredoc、here-string、`<`）, "before": 直前の区切り（最初は None、改行は "\\n"）,
+    "nested": 置換（`$(…)` など）の中か, "header": for・case などの頭か, "opaque": 中を読めなかったか}。
+    リダイレクトとその先は、語に入れない。予約語（if、then、do、! など）は外す。
+    閉じない引用や heredoc は、入力の終わりまでを読む（捨てない）。置換の中の部分は、最後に並べる。
+    """
+    lexer = _Lexer(text or '', 0)
+    lexer.run(None)
+    return lexer.parts + lexer.nested
+
+
+class _Lexer:
+    def __init__(self, text, depth, heredocs=None):
+        self.text, self.i, self.depth = text, 0, depth
+        self.parts, self.nested, self.closing = [], [], None
+        self.heredocs = [] if heredocs is None else heredocs   # [(区切りの語, 行頭のタブを除くか)]
+
+    @staticmethod
+    def _part(before):
+        return {'words': [], 'raw': [], 'writes': [], 'stdin': False, 'before': before, 'nested': False,
+                'header': False, 'opaque': False}
+
+    def run(self, closing):
+        """入力の終わりか、閉じる文字（closing）まで読む。"""
+        part, paren, self.closing = self._part(None), 0, closing
+        text = self.text
+        while True:
+            while self.i < len(text) and (text[self.i] in ' \t\r' or text.startswith('\\\n', self.i)):
+                self.i += 2 if text[self.i] == '\\' else 1
+            if self.i >= len(text):
+                break
+            char = text[self.i]
+            if char == '\n':
+                self.i += 1
+                self._bodies()
+                part = self._cut(part, '\n')
+                continue
+            if char == '#':   # 語の頭の # から行末までは注釈
+                end = text.find('\n', self.i)
+                self.i = len(text) if end < 0 else end
+                continue
+            if (closing == '`' and char == '`') or (closing == ')' and char == ')' and not paren):
+                self.i += 1
+                break
+            if char in '<>' and text.startswith('(', self.i + 1):   # プロセス置換 <(…)。語として読む
+                self._add(part, *self._word())
+                continue
+            operator = next((op for op in SPLIT_OPERATORS if text.startswith(op, self.i)), None)
+            if operator in REDIRECTS:
+                self.i += len(operator)
+                self._redirect(part, operator)
+                continue
+            if operator:
+                self.i += len(operator)
+                if operator == '(':
+                    paren += 1
+                elif operator == ')' and paren:
+                    paren -= 1
+                part = self._cut(part, operator)
+                continue
+            start = self.i
+            word = self._word()
+            if self.i == start:
+                self.i += 1   # 読めない文字（念のため。先に進まずに止まらないように）
+                continue
+            if self.i < len(text) and text[self.i] in '<>' and FD.fullmatch(text[start:self.i]):
+                continue   # 空白なしの 2> の 2 はファイル記述子（次の回で、リダイレクトとして読む）
+            self._add(part, *word)
+        self._cut(part, None)
+
+    @staticmethod
+    def _add(part, literal, certain, raw):
+        part['words'].append((literal if certain else raw, certain))
+        part['raw'].append(raw)
+
+    def _cut(self, part, operator):
+        """部分を閉じ、次の部分を始める。"""
+        while part['words'] and part['raw'][0] in RESERVED:
+            part['words'].pop(0)
+            part['raw'].pop(0)
+        if part['raw'] and part['raw'][0] in HEADERS:
+            part['header'] = True
+        if part['words'] or part['writes'] or part['stdin'] or part['opaque']:
+            del part['raw']
+            self.parts.append(part)
+        return self._part(operator)
+
+    def _bodies(self):
+        """改行の後に、その行で始めた heredoc の中身を読み飛ばす。"""
+        while self.heredocs:
+            delimiter, tabs = self.heredocs.pop(0)
+            while self.i < len(self.text):
+                end = self.text.find('\n', self.i)
+                line = (self.text[self.i:] if end < 0 else self.text[self.i:end]).rstrip('\r')
+                self.i = len(self.text) if end < 0 else end + 1
+                if (line.lstrip('\t') if tabs else line) == delimiter:
+                    break
+
+    def _redirect(self, part, operator):
+        while self.i < len(self.text) and self.text[self.i] in ' \t':
+            self.i += 1
+        if self.i >= len(self.text) or self.text[self.i] in '\n;&|()' or \
+                (self.text[self.i] in '<>' and not self.text.startswith('(', self.i + 1)):
+            return   # 先の無いリダイレクト（解釈できない入力）。何も書かないとみなす
+        literal, certain, raw = self._word()
+        if operator in ('<<', '<<-'):
+            self.heredocs.append((literal, operator == '<<-'))
+            part['stdin'] = True
+        elif operator in ('<<<', '<'):
+            part['stdin'] = True
+        elif operator == '<&' or (operator == '>&' and re.fullmatch(r'\d+-?|-', literal)):
+            pass   # ファイル記述子の付け替え・閉じ（2>&1、<&3、>&-）
+        elif not (certain and DEVICES.match(literal)):
+            part['writes'].append(literal if certain else raw)
+
+    def _word(self):
+        """1語を読む。(引用を外した文字列, 確かな語か, 書かれたままの文字列)。
+
+        展開（$、`、ファイル名の展開、~）を含む語は、実行するまで中身が決まらないので、確かな語にしない。
+        置換の中のコマンドは、別の部分として nested に足す。
+        """
+        text, start, out, certain = self.text, self.i, [], True
+        while self.i < len(text):
+            char = text[self.i]
+            if char in ' \t\r\n;&|()' or (char == '`' and self.closing == '`'):
+                break
+            if char in '<>':
+                if not text.startswith('(', self.i + 1):
+                    break
+                self.i += 2
+                self._substitute(')')
+                certain = False
+                continue
+            if char == '\\':
+                if text.startswith('\n', self.i + 1):
+                    self.i += 2   # 行の続き
+                    continue
+                out.append(text[self.i + 1:self.i + 2])
+                self.i += 2
+                continue
+            if char == "'":
+                end = text.find("'", self.i + 1)
+                end = len(text) if end < 0 else end
+                out.append(text[self.i + 1:end])
+                self.i = end + 1
+                continue
+            if char == '"':
+                self.i += 1
+                while self.i < len(text) and text[self.i] != '"':
+                    inner = text[self.i]
+                    if inner == '\\' and self.i + 1 < len(text):
+                        following = text[self.i + 1]
+                        if following != '\n':
+                            out.append(following if following in '$`"\\' else inner + following)
+                        self.i += 2
+                    elif inner in '$`':
+                        certain = False
+                        out.append(self._expansion())
+                    else:
+                        out.append(inner)
+                        self.i += 1
+                self.i += 1
+                continue
+            if char in '$`':
+                if char == '$' and text.startswith("$'", self.i):   # $'…'（ANSI-C の引用）
+                    end = self.i + 2
+                    while end < len(text) and text[end] != "'":
+                        end += 2 if text[end] == '\\' else 1
+                    out.append(text[self.i:end + 1])
+                    self.i = end + 1
+                    certain = False
+                    continue
+                out.append(self._expansion())
+                certain = False
+                continue
+            if char in '*?[{' or (char == '~' and self.i == start):
+                certain = False
+            out.append(char)
+            self.i += 1
+        raw = text[start:self.i]
+        if raw in ('[', '[[', ']]', '{', '}'):
+            certain = True   # 単独の [ は test コマンド。{ } は予約語
+        return ''.join(out), certain, raw
+
+    def _expansion(self):
+        """$ か ` で始まる展開を読み、書かれたままの文字列を返す。コマンドの置換は、中を別の部分として読む。"""
+        text, start = self.text, self.i
+        if text[self.i] == '`':
+            self.i += 1
+            self._substitute('`')
+        elif text.startswith('$((', self.i):   # 算術式。コマンドではない
+            depth, self.i = 0, self.i + 1
+            while self.i < len(text):
+                depth += {'(': 1, ')': -1}.get(text[self.i], 0)
+                self.i += 1
+                if depth == 0:
+                    break
+        elif text.startswith('$(', self.i):
+            self.i += 2
+            self._substitute(')')
+        elif text.startswith('${', self.i):
+            depth = 0
+            while self.i < len(text):
+                depth += {'{': 1, '}': -1}.get(text[self.i], 0)
+                self.i += 1
+                if depth == 0:
+                    break
+        else:
+            match = re.compile(r'\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])?').match(text, self.i)
+            self.i = match.end()
+        return text[start:self.i]
+
+    def _substitute(self, closing):
+        """置換の中を、別のコマンドとして読む。深すぎるときは、中を読まずに「解釈できない」部分にする。"""
+        inner = _Lexer(self.text, self.depth + 1, self.heredocs)
+        inner.i = self.i
+        if self.depth + 1 > MAX_DEPTH:
+            depth = 1
+            while inner.i < len(self.text) and depth:
+                char = self.text[inner.i]
+                if closing == ')':
+                    depth += {'(': 1, ')': -1}.get(char, 0)
+                elif char == '`':
+                    depth = 0
+                inner.i += 1
+            part = self._part(None)
+            part.update(opaque=True, nested=True)
+            del part['raw']
+            self.nested.append(part)
+        else:
+            inner.run(closing)
+            for part in inner.parts + inner.nested:
+                part['nested'] = True
+                self.nested.append(part)
+        self.i = inner.i
+
+
 def _hide(text):
     """`名前=値` の値を `…` にする。見出しに、環境の値（アカウント番号など）を出さない。"""
     return text.split('=', 1)[0] + '=…' if ASSIGNMENT.match(text) else text

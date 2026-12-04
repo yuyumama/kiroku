@@ -22,6 +22,7 @@ from test_skeleton import LEDGER, PROPOSAL, skeleton
 approvals = aggregate.approvals
 practices = aggregate.practices
 NOW = test_review.NOW
+TWELFTH_FORMAT_VERSION = "474613d"   # 版12の骨組みを作っていた main（承認の区分の作り方を変える前。#40）
 EIGHTH_FORMAT_VERSION = "e6b93b0"   # 版8の骨組みを作っていた main（対象の型の行を求める前）
 SEVENTH_FORMAT_VERSION = "cdf4c0b"   # 版7の骨組みを作っていた main（PR #27 のマージ。承認の記録を足す前）
 ANSWERS = {"accept": {"outcome": "selected", "selectedOption": "accept"},
@@ -92,6 +93,22 @@ class ApprovalTest(test_review.ReviewSandbox):
         self.assertIn("- `approval:git diff`：承認 3 回（2 セッション）、拒否 0 回、取り消し 0 回", text)
         self.assertIn("規則の案：`git diff`、`git diff *`（2語＋`*`）", text)
         self.assertIn("当たらない例：`git push --force origin main`", text)
+
+    def test_approvals_with_a_redirect_are_writes_without_a_rule(self):
+        """#40 の4：ファイルへの出力を含む承認は、少なくとも手元の書き換えにし、`echo *` のような規則の案を出さない。"""
+        self.approve("sess_a", [("echo hi > notes.txt", "accept"), ("time npm test", "accept")])
+        self.approve("sess_b", [("echo done >> status.txt", "accept"), ("time npm test", "accept")])
+        data = aggregate.aggregate(self.root)
+        found = group(data, "echo")
+        self.assertEqual((found["candidate"], found["class"], found["rule"]), (True, "write", None))
+        self.assertIn("リダイレクト", found["rule_note"])
+        text = aggregate.render(data, section="approvals")
+        self.assertIn("- `approval:echo`：承認 2 回（2 セッション）", text)
+        self.assertIn("規則の案なし（ファイルへの出力（リダイレクト）を含むコマンドを承認している。", text)
+        # 前置きを外した見出し。規則は、前置きを含む完全一致だけ
+        npm = group(data, "npm test")
+        self.assertEqual(npm["rule"]["patterns"], ["time npm test"])
+        self.assertEqual(npm["rule"]["tier"], "exact")
 
     def test_many_approvals_in_one_session_are_not_a_candidate(self):
         """D34：1つのセッションで同じコマンドを10回承認しても、その場限りの作業として候補にしない。"""
@@ -261,9 +278,11 @@ class RuleTest(test_review.ReviewSandbox):
         self.assertEqual(approvals.rule_for(["git status"])[0]["patterns"], ["git status"])
         self.assertEqual(approvals.rule_for(["cat a.md", "cat b.md"])[0]["patterns"], ["cat *"])
         self.assertEqual(approvals.rule_for(["pytest -q", "pytest -k x"])[0]["patterns"], ["pytest *"])
+        # 2語目がフラグ（-m）なので、2語の段（Kiro の資料では plain word のときに出る）にせず、1語の段を考える。
+        # `python3 *` は危険な変形に当たるので、規則にしない（版12では `python3 -m *` を考えて、同じく外していた）。
         rule, why = approvals.rule_for(["python3 -m pytest -q", "python3 -m pytest -k x"])
         self.assertIsNone(rule)
-        self.assertIn("危険な変形（`python3 -m http.server`）", why)
+        self.assertIn("規則 `python3 *` が、危険な変形", why)
         rule, why = approvals.rule_for(["sudo ls", "sudo cat x"])
         self.assertIsNone(rule)
         self.assertIn("完全一致でしか", why)
@@ -297,6 +316,114 @@ class RuleTest(test_review.ReviewSandbox):
         self.assertEqual(approvals.heading("python3 run_tests.py -v"), "python3 run_tests.py")
 
 
+class PrefixAndShapeTest(test_review.ReviewSandbox):
+    """#40：前置き、シェルの -lc、改行、heredoc、リダイレクトを読んで区分を決め、危険な操作に当たる規則を出さない。
+
+    コマンドは作り物。シェルの読み方は bash(1) と手元の bash 5.2 で確かめたもの（commands.split の注記）。
+    Kiro が改行やリダイレクトをどう扱うかは確かめていない。
+    """
+    CONFIG = {"tests": [{"match": r"\bpytest\b", "report": "reports/junit.xml"}]}
+    HEREDOC_NOTES = "cat > notes.md <<'EOF'\n# 手順\n- step one; step two && done\nEOF"
+    HEREDOC_PY = "cat > check.py <<'EOF'\nimport os\nprint(os.getcwd())\nEOF"
+
+    def decided(self, command):
+        found = approvals.decide(command, self.CONFIG)
+        return found["heading"], found["kind"]
+
+    def test_prefixes_and_shell_c_are_read_through(self):
+        cases = {"time rm -rf build": ("rm -rf", "irreversible"),
+                 "nohup rm -rf build &": ("rm -rf", "irreversible"),
+                 "setsid rm -rf build": ("rm -rf", "irreversible"),
+                 "timeout 60 rm -rf build": ("rm -rf", "irreversible"),
+                 "nice -n 5 time -p rm -rf build": ("rm -rf", "irreversible"),
+                 "bash -lc 'rm -rf build'": ("bash -lc", "code"),
+                 "zsh -lc 'git push --force origin main'": ("zsh -lc", "code"),
+                 "bash -ec 'npm test'": ("bash -ec", "code"),
+                 "time npm test": ("npm test", "check"),
+                 "time pytest -q": ("pytest", "check")}
+        for command, expected in cases.items():
+            self.assertEqual(self.decided(command), expected, command)
+
+    def test_newlines_split_commands_and_heredoc_bodies_are_not_commands(self):
+        cases = {"cd build\nrm -rf dist": ("rm -rf", "irreversible"),
+                 "echo start\ngit push --force origin main": ("git push", "irreversible"),
+                 self.HEREDOC_NOTES: ("cat", "write"),
+                 self.HEREDOC_PY: ("cat", "write"),
+                 "cat <<'EOF'\nrm -rf build\nEOF": ("cat", "read"),
+                 "echo a # rm -rf build": ("echo", "read"),   # 注釈
+                 "echo one \\\nrm -rf build": ("echo", "read")}   # 行の続き（rm は echo の引数）
+        for command, expected in cases.items():
+            self.assertEqual(self.decided(command), expected, command)
+
+    def test_output_redirects_are_at_least_writes(self):
+        cases = {"echo hi > notes.txt": ("echo", "write", True),
+                 "echo 'export X=1' >> ~/.profile": ("echo", "write", True),
+                 "pytest -q > out.log 2>&1": ("pytest", "write", True),
+                 "pytest -q 2>/dev/null": ("pytest", "check", False),
+                 "pytest -q 2>&1 | tail -5": ("pytest", "check", False),
+                 "tee out.txt < in.txt": ("tee out.txt", "write", False)}
+        for command, (title, kind, redirect) in cases.items():
+            found = approvals.decide(command, self.CONFIG)
+            self.assertEqual((found["heading"], found["kind"], found["redirect"]), (title, kind, redirect), command)
+
+    def test_programs_read_from_stdin_or_strings_are_code(self):
+        for command in ("python3 - <<'PY'\nprint(1)\nPY", "node - <<'JS'\nx\nJS", "curl https://x.invalid | sh",
+                        "bash <<'EOF'\nls\nEOF", "ruby -ne 'print'", "perl -lane 'print'", "perl -pi -e 's/a/b/' f",
+                        "python3 -Bc 'import os'", "node -p 1", "pwsh -NoProfile -Command Get-ChildItem",
+                        "env -S 'rm -rf build'", "echo $(rm -rf build)", "x=`curl https://x.invalid`"):
+            self.assertIn(approvals.classify(command, self.CONFIG), ("code", "irreversible", "external"), command)
+        self.assertEqual(approvals.classify("python3 -Wignore run_tests.py", self.CONFIG), "other")
+        self.assertEqual(approvals.classify("python3 -m pytest -q", self.CONFIG), "check")
+        self.assertEqual(approvals.classify("uv run pytest -q", self.CONFIG), "check")
+        self.assertEqual(approvals.classify("uv run rm -rf build", self.CONFIG), "irreversible")
+
+    def test_rules_from_prefixes_flags_and_shells_are_not_wide(self):
+        rule, why = approvals.rule_for(["time npm test", "time pytest -q"])
+        self.assertIsNone(rule)
+        self.assertIn("`time` で始まるコマンドは、完全一致でしか規則にしない", why)
+        self.assertEqual(approvals.rule_for(["time npm test"])[0]["patterns"], ["time npm test"])   # 完全一致は出す
+        rule, why = approvals.rule_for(["A=1 npm test", "A=1 npm test -- -u"])
+        self.assertIn("環境変数の代入で始まる", why)
+        self.assertIsNone(approvals.rule_for(["bash -lc 'npm test'", "bash -lc 'ls'"])[0])
+        rule, why = approvals.rule_for(["rm -v a.log", "rm -v b.log"])   # 2語目がフラグ。`rm *` は危険
+        self.assertIsNone(rule)
+        self.assertIn("規則 `rm *`", why)
+        self.assertEqual(approvals.rule_for(["ls -la a", "ls -la b"])[0]["patterns"], ["ls *"])
+        rule, why = approvals.rule_for(["uv run pytest -q", "uv run pytest -k x"])
+        self.assertIsNone(rule)
+        self.assertIn("`uv run rm -rf build`（取り返しがつかない）にも当たる", why)
+        rule, why = approvals.rule_for(["git branch -a", "git branch -vv"])
+        self.assertIn("`git branch -D main`（取り返しがつかない）", why)
+
+    def test_accepted_rules_never_admit_a_dangerous_continuation(self):
+        for keys in (["git diff", "git diff HEAD"], ["cat a"], ["pytest -q", "pytest"], ["npm run build", "npm run lint"],
+                     ["ls -la a", "ls -la b"], ["python3 run_tests.py -v", "python3 run_tests.py -k x"],
+                     ["echo hi", "echo done"]):
+            rule, why = approvals.rule_for(keys)
+            self.assertIsNotNone(rule, why)
+            for pattern in rule["patterns"]:
+                for continuation in approvals.CONTINUATIONS if pattern.endswith(" *") else ():
+                    sample = pattern[:-1] + continuation
+                    self.assertNotIn(approvals.classify(sample, approvals.NO_TESTS), approvals.EXCLUDED, sample)
+
+    def test_the_issue_table_no_longer_gives_reads_or_undecided(self):
+        """#40 の再現の表：どれも「区分を決められない」「読み取り」にならない。"""
+        for command in ("time rm -rf build", "nohup rm -rf build &", "setsid rm -rf build", "timeout 60 rm -rf build",
+                        "bash -lc 'rm -rf build'", "zsh -lc 'git push --force origin main'", "cd build\nrm -rf dist",
+                        "echo start\ngit push --force origin main", self.HEREDOC_NOTES, self.HEREDOC_PY,
+                        "echo hi > notes.txt", "echo 'export X=1' >> ~/.profile"):
+            self.assertNotIn(approvals.classify(command, self.CONFIG), ("other", "read", "check"), command)
+            self.assertNotEqual(approvals.decide(command, self.CONFIG)["heading"], "step two", command)
+
+
+CONSENT = ("### Q1. 「差分を見る」（git diff）を、毎回あなたが許可しています。これからは自動で通してよいですか？\n\n"
+           "- 手がかり：`approval:git diff`\n"
+           "- 見立て：a（自動で通してよい）。2つの会話で承認し、拒否は無い\n"
+           "- 回答：a（見立てのとおり）\n"
+           "- 引用（回答）：「はい」\n"
+           "- 反映：P1 を出した")
+
+
 class ApprovalReportTest(test_skeleton.SkeletonBase):
     """レポート（版8）：承認の候補は対象の型になり、採用した後の承認を数えて追う。"""
 
@@ -305,13 +432,19 @@ class ApprovalReportTest(test_skeleton.SkeletonBase):
         log(self.home, self.root, "sess_a", [("git diff", "accept")], days_ago=1)
         log(self.home, self.root, "sess_b", [("git diff HEAD~1", "accept")], days_ago=1)
 
+    def ask(self, text, body=CONSENT):
+        marker = skeleton.QUESTION_HEADING + "\n\n"
+        start = text.index(marker) + len(marker)
+        return text[:start] + body + text[text.index("\n", start):]
+
     def test_an_approval_candidate_is_a_target_and_is_followed(self):
         path, text = self.new_report()
         self.assertTrue(text.startswith(skeleton.MARK))
         self.assertIn('"approval:git diff": {"count": 2, "sessions": 2}', text)
         self.assertIn("`approval:git diff`", text.split("## ハーネスの診断", 1)[1])   # 型ごとの負担（D6）
         proposal = PROPOSAL.replace("`tool:make test`", "`approval:git diff`")
-        body = skeleton.SLOT.sub("なし", self.propose(text, proposal).replace(skeleton.slot("確認済み／未確認"), "確認済み"))
+        body = skeleton.SLOT.sub("なし", self.propose(self.ask(text), proposal)
+                                 .replace(skeleton.slot("確認済み／未確認"), "確認済み"))
         done = self.check(path, body)
         self.assertEqual(done.returncode, 0, done.stdout)
         done = self.check(path, body.replace("`approval:git diff`", "`approval:git log`"))
@@ -335,7 +468,7 @@ class ApprovalReportTest(test_skeleton.SkeletonBase):
         marker = "## 一歩先の改善案\n\n"
         start = text.index(marker) + len(marker)
         body = text[:start] + one_step + text[text.index("\n", start):]
-        body = skeleton.SLOT.sub("なし", self.propose(body, PROPOSAL.replace("### P1.", "### P2."))
+        body = skeleton.SLOT.sub("なし", self.propose(self.ask(body), PROPOSAL.replace("### P1.", "### P2."))
                                  .replace(skeleton.slot("確認済み／未確認"), "確認済み"))
         done = self.check(path, body)
         self.assertEqual(done.returncode, 1, done.stdout)
@@ -345,6 +478,76 @@ class ApprovalReportTest(test_skeleton.SkeletonBase):
         # 版8までのレポートは、作ったときの規則のまま（対象の型の行を求めない）。
         done = self.check(path, body.replace(skeleton.MARK, "<!-- kiroku-report:8 -->"))
         self.assertEqual(done.returncode, 0, done.stdout)
+
+    def test_an_approval_proposal_needs_an_answer_from_the_user(self):
+        """#40 の5：許可の案は、利用者が答えた質問があるときだけ出せる。未回答のまま、見立てで案にしない（版13から）。"""
+        path, text = self.new_report()
+        proposal = PROPOSAL.replace("`tool:make test`", "`approval:git diff`")
+
+        def written(question):
+            body = self.propose(self.ask(text, question) if question else text, proposal)
+            return skeleton.SLOT.sub("なし", body.replace(skeleton.slot("確認済み／未確認"), "確認済み"))
+
+        self.assertEqual(self.check(path, written(CONSENT)).returncode, 0)
+        needed = "P1：許可の案（対象の型 `approval:git diff`）には、利用者が答えた質問"
+        done = self.check(path, written(None))   # 質問が無い
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn(needed, done.stdout)
+        unanswered = CONSENT.replace("- 回答：a（見立てのとおり）\n- 引用（回答）：「はい」\n", "- 回答：未回答\n")
+        done = self.check(path, written(unanswered))
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn(needed, done.stdout)
+        other = CONSENT.replace("`approval:git diff`", "`approval:git status`")   # ほかの候補への答え
+        self.assertIn(needed, self.check(path, written(other)).stdout)
+        # 版12までのレポートは、作ったときの規則のまま（答えを求めない）
+        done = self.check(path, written(None).replace(skeleton.MARK, "<!-- kiroku-report:12 -->"))
+        self.assertEqual(done.returncode, 0, done.stdout)
+
+    def test_twelfth_format_report_keeps_the_old_headings_and_classes(self):
+        """版12（前置きを外す前の main）で作り、検査を通ったレポートが、更新しただけで不一致にならない。
+
+        版12では `time npm test` の見出しが「time npm」、区分は「区分を決められない」で、許可の候補になった。
+        版13では見出しが「npm test」になる。版12のレポートの検証値と、台帳の対象の型は、版12の作り方で数える。
+        """
+        work = Path(tempfile.mkdtemp(prefix="kiroku-old-"))
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        scripts = test_skeleton.old_scripts(work, TWELFTH_FORMAT_VERSION)
+        if scripts is None:
+            self.skipTest("以前の版（%s）が git の履歴にありません" % TWELFTH_FORMAT_VERSION)
+        log(self.home, self.root, "sess_c", [("time npm test", "accept"), ("bash -lc 'ls'", "accept")], days_ago=1)
+        log(self.home, self.root, "sess_d", [("time npm test", "accept"), ("bash -lc 'ls'", "accept")], days_ago=1)
+        old = self.cli("--since", "7d", "--new-report", script=str(scripts / "aggregate.py"))
+        self.assertEqual(old.returncode, 0, old.stdout + old.stderr)
+        path = sorted((self.data / "reports").glob("*.md"))[-1]
+        text = path.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("<!-- kiroku-report:12 -->"))
+        self.assertIn('"approval:time npm": {"count": 2, "sessions": 2}', text)
+        self.assertIn('"approval:bash -lc": {"count": 2, "sessions": 2}', text)
+        filled = skeleton.SLOT.sub("なし", self.propose(text, PROPOSAL.replace("`tool:make test`", "`approval:time npm`"))
+                                   .replace(skeleton.slot("確認済み／未確認"), "確認済み"))
+        path.write_text(filled, encoding="utf-8")
+        before = self.cli("--check-report", str(path), script=str(scripts / "aggregate.py"))
+        self.assertEqual(before.returncode, 0, before.stdout)
+        after = self.cli("--check-report", str(path))
+        self.assertEqual(after.returncode, 0, after.stdout)
+        # 今の集約では、見出しは前置きを外した「npm test」、bash -lc は任意のコードの実行で候補にしない
+        data = aggregate.aggregate(self.root)
+        self.assertEqual(group(data, "npm test")["class"], "check")
+        self.assertIn("approval:npm test", data["approvals"]["candidates"])
+        self.assertNotIn("approval:bash -lc", data["approvals"]["candidates"])
+        self.assertEqual(group(data, "bash -lc")["class"], "code")
+        # 台帳：版12のレポートの対象の型（approval:time npm）は、版12の見出しで数える
+        adopted = self.cli("adopt", "P1", script=LEDGER)
+        self.assertEqual(adopted.returncode, 0, adopted.stdout)
+        tracked = aggregate.aggregate(self.root)["adopted"][0]
+        self.assertEqual((tracked["target"], tracked["before"]), ("approval:time npm", 2))
+        # 更新の後に作るレポートは版13で、今の見出しで書く
+        newer = self.cli("--since", "7d", "--new-report")
+        self.assertEqual(newer.returncode, 0, newer.stdout + newer.stderr)
+        made = sorted((self.data / "reports").glob("*.md"), key=lambda p: p.stem)[-1].read_text(encoding="utf-8")
+        self.assertTrue(made.startswith(skeleton.MARK))
+        self.assertIn('"approval:npm test": {"count": 2, "sessions": 2}', made)
+        self.assertNotIn("approval:time npm", made.split("```kiroku-facts", 1)[1])
 
     def test_eighth_format_report_from_the_previous_version_still_passes(self):
         """版8（対象の型の行を求める前の main）で作り、検査を通ったレポートが、更新しただけで不一致にならない。"""

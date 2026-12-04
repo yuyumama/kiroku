@@ -858,7 +858,8 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         if kind == "test":
             return [f["_time"] for f in all_failures if f["class"] == REGRESSION and f["test_id"] == name]
         if kind == "approval":
-            return approvals.occurrences(approval_answers, target)
+            # 版13で、承認の区分と見出しの作り方を変えた（#40）。版12までのレポートの対象の型は、そのころの見出しで数える。
+            return approvals.occurrences(approval_answers, target, legacy=report_version(report) < 13)
         return None
 
     read_after = {}
@@ -1047,6 +1048,10 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         "approvals": approvals.summarize(approval_answers, approval_logs, approval_hashes, since, until,
                                          approval_pairing,
                                          positive_setting(load_config(root), "approval_min_sessions")),
+        # 版12までの区分と見出しでまとめたもの。版12までのレポートの検査だけに使う（as_version）。
+        "approvals_v12": approvals.summarize(approvals.as_v12(approval_answers), approval_logs, approval_hashes,
+                                             since, until, approval_pairing,
+                                             positive_setting(load_config(root), "approval_min_sessions"), v12=True),
         "topics": notes.topics(findings, since, until),
         # 版5までの判定（手作業の確認を数えない）。以前の版のレポートの検査だけに使う（as_version）。
         "topics_v5": notes.topics([f for f in findings if f["kind"] != notes.MANUAL_CHECK], since, until),
@@ -1681,7 +1686,16 @@ def as_version(data, version):
     もの（tool_failures_v10、unrecorded_calls_v10）で比べ、健康診断を無しにする。
     版12で、集約の出力に既存の仕組み（skill、エージェント、hook）の一覧を足した。そこに出たパスは
     質問の手がかりになるので、版11までは一覧を無しにして、手がかりの照合を作ったときのままにする。
+    版13で、承認の区分と見出しの作り方を変えた（前置きとシェルの -c を外す、改行・heredoc・リダイレクトを
+    読む。#40）。許可の候補は検証値の対象の型に入るので、版12までは、そのころの区分と見出しでまとめたもの
+    （approvals_v12）で比べる。
     """
+    if version >= 13:
+        return data
+    if data.get("approvals_v12") is not None:
+        data = dict(data, approvals=data["approvals_v12"])
+        data["report_facts"] = reportcheck.facts(data)
+        data["burden"] = diagnose.burden(data)   # 対象の型から作るので、作り直す
     if version >= 12:
         return data
     data = dict(data, mechanisms=[])
@@ -1989,6 +2003,8 @@ def main(argv=None):
                 asked, unverified = answers.validate(root, body, known, data['question_max'])
                 errors += asked
                 notices = list(notices) + unverified
+            if form >= 13:   # 版13から。許可の案には、利用者が答えた質問が要る（未回答のまま案にしない）
+                errors += answers.consent(body)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             errors, notices = ['レポートを検査できません：' + str(exc)], []
         for line in errors + notices:

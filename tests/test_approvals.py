@@ -476,7 +476,7 @@ class ApprovalReportTest(test_skeleton.SkeletonBase):
         done = self.check(path, body.replace("- 段：1→2\n", "- 段：1→2\n- 対象の型：`approval:git diff`\n"))
         self.assertEqual(done.returncode, 0, done.stdout)
         # 版8までのレポートは、作ったときの規則のまま（対象の型の行を求めない）。
-        done = self.check(path, body.replace(skeleton.MARK, "<!-- kiroku-report:8 -->"))
+        done = self.check(path, test_skeleton.earlier(body, 8))
         self.assertEqual(done.returncode, 0, done.stdout)
 
     def test_an_approval_proposal_needs_an_answer_from_the_user(self):
@@ -500,7 +500,7 @@ class ApprovalReportTest(test_skeleton.SkeletonBase):
         other = CONSENT.replace("`approval:git diff`", "`approval:git status`")   # ほかの候補への答え
         self.assertIn(needed, self.check(path, written(other)).stdout)
         # 版12までのレポートは、作ったときの規則のまま（答えを求めない）
-        done = self.check(path, written(None).replace(skeleton.MARK, "<!-- kiroku-report:12 -->"))
+        done = self.check(path, test_skeleton.earlier(written(None), 12))
         self.assertEqual(done.returncode, 0, done.stdout)
 
     def test_twelfth_format_report_keeps_the_old_headings_and_classes(self):

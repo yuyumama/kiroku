@@ -400,18 +400,22 @@ LINE_TEXT_CHARS = 100   # 候補に添える行の文面の長さ（文字数）
 
 
 def _scan(text):
-    """文書を行ごとに読み、(コードとして書かれた部分, 書き方から参照と決まるもの) を返す。
+    """文書を行ごとに読み、(コードとして書かれた部分, 書き方から参照と決まるもの, ツリー図) を返す。
 
     コード：[(行番号, 中身, 行の文面)]。インラインのコードと、コードブロックの各行。
     参照：[(行番号, 種類, 参照先, 行の文面)]。種類は file・folder（Kiro のファイル参照 #[[file:…]]）か
     link（Markdown のリンク）。コードの中に書かれたものは、記法の説明や例なので、参照として数えない。
+    ツリー図：コードブロックの中の構成図（_trees）。版13から、行ごとではなく、図の上の行からつないだパスで確かめる。
     """
-    spans, refs, fenced = [], [], False
+    spans, refs, trees, fenced, block = [], [], [], False, []
     for number, line in enumerate(text.splitlines(), 1):
         if line.lstrip().startswith("```"):
-            fenced = not fenced
+            if fenced:
+                trees += _trees(block)
+            fenced, block = not fenced, []
             continue
         if fenced:
+            block.append((number, line))
             if line.strip():
                 spans.append((number, line.strip(), line.strip()))
             continue
@@ -420,7 +424,114 @@ def _scan(text):
         prose = INLINE_CODE.sub(" ", line)
         refs += [(number, m.group(1), m.group(2).strip(), line.strip()) for m in FILE_REFERENCE.finditer(prose)]
         refs += [(number, "link", m.group(1), line.strip()) for m in MARKDOWN_LINK.finditer(prose)]
-    return spans, refs
+    if fenced:
+        trees += _trees(block)   # 閉じていないコードブロック
+    return spans, refs, trees
+
+
+# ツリー図の行（版13から。#41）。行の頭の罫線の位置で深さを決める。罫線は、tree の UTF-8 の ├── └──（縦線 │ の
+# 後ろは NBSP と空白）と ASCII の |-- `--（tree の color.c で確認。2026-12）、Windows の tree /A の +--- \---。
+# 似た実装の tree2dir（github.com/solancer/tree2dir）は、│ の数と空白の幅で深さを数え、ASCII の罫線は読まない。
+# ここでは、罫線の位置（列）を比べ、上の行のうち、より浅い位置にある最も近い行を親にする（スタック）。
+TREE_LINE = re.compile(r"^([\s│|\u00a0]*?)((?:├|└)─+|[|`+\\]-{2,})[ \t\u00a0]*(.*)$")
+
+
+def _tree_name(text):
+    """ツリー図の行の名前。最初の語（後ろの説明や注記は除く）。名前と読めないもの（[id]、…）は None。"""
+    words = (text or "").split()
+    token = words[0].rstrip(":：,，、") if words else ""
+    if not token or token in ("...", "…", "⋮") or "://" in token or any(c in NOT_PATH_CHARS for c in token) \
+            or ".." in token.strip("/").split("/"):
+        return None
+    return token
+
+
+def _trees(block):
+    """コードブロックの行から、ツリー図を読む。[{"root", "entries", "lines"}]。
+
+    root：図のすぐ上の、罫線の無い1語の行（tree の出力の1行目、`notes/` など）。(行番号, 名前, 行) か None。
+    entries：[(行番号, 根からの名前の並び, 行)]。名前と読めない段は None。lines：図に使った行の番号。
+    """
+    trees, current, previous = [], None, None
+    for number, line in block:
+        found = TREE_LINE.match(line)
+        if not found or not found.group(3).strip():
+            stripped = line.strip()
+            if current is not None and stripped and set(stripped) <= set("│|"):
+                current["lines"].add(number)   # 縦線だけの行。図の続き
+                continue
+            if current is not None:
+                trees.append(current)
+                current = None
+            previous = (number, line) if stripped else None
+            continue
+        if current is None:
+            current = {"root": None, "entries": [], "lines": set(), "stack": []}
+            words = previous[1].split() if previous else []
+            if len(words) == 1 and _tree_name(words[0]):
+                current["root"] = (previous[0], _tree_name(words[0]), previous[1].strip())
+                current["lines"].add(previous[0])
+        column, stack = len(found.group(1)), current["stack"]
+        while stack and stack[-1][0] >= column:
+            stack.pop()
+        name = _tree_name(found.group(3))
+        current["entries"].append((number, [segment for _, segment in stack] + [name], line.strip()))
+        current["lines"].add(number)
+        stack.append((column, name))
+        previous = None
+    if current is not None:
+        trees.append(current)
+    for tree in trees:
+        del tree["stack"]
+    return trees
+
+
+def _tree_problems(root, tree, bases, cache):
+    """ツリー図のうち、見つからないもの。[(参照, 理由, 行番号, 行)]。
+
+    図の名前は、上の行からつないだパスで確かめる。無いところは一番上だけを出し、その下の行の数を添える
+    （作る予定のフォルダの図が、行の数だけ候補にならないように）。根が無く、図の1段目がルートか文書の
+    フォルダにあるときは、根はリポジトリ自身の名前とみなす。名前と読めない段（[id] など）の下は確かめない。
+    """
+    _, (index, _) = _context(root, cache)
+    roots = [Path(root)] + [Path(b) for b in bases if Path(b) != Path(root)]
+
+    def at_base(relative):
+        return any((base / relative).exists() for base in roots)
+
+    def found(relative):
+        return at_base(relative) or _elsewhere(relative, index) or _ignored(root, relative)
+
+    entries, prefix = tree["entries"], ""
+    if tree["root"] is not None:
+        number, name, line = tree["root"]
+        base = name.strip("/")
+        if base not in ("", "."):
+            tops = [segments[0].strip("/") for _, segments, _ in entries if len(segments) == 1 and segments[0]]
+            if at_base(base) or (not any(at_base(top) for top in tops) and found(base)):
+                prefix = base
+            elif not any(at_base(top) for top in tops):
+                below = len(entries)
+                return [(name, "見つからない（ツリー図の根。探した場所：%s）%s" % (
+                    _places(root, roots, name), "。この下の %d 行は、確かめていない" % below if below else ""),
+                    number, line)]
+    problems, missing = [], {}
+    for number, segments, line in entries:
+        if any(segment is None for segment in segments):
+            continue
+        parts = tuple(segment.strip("/") for segment in segments)
+        ancestor = next((parts[:depth] for depth in range(1, len(parts)) if parts[:depth] in missing), None)
+        if ancestor is not None:
+            problems[missing[ancestor]][3] += 1
+            continue
+        relative = "/".join(((prefix,) if prefix else ()) + parts)
+        if found(relative):
+            continue
+        missing[parts] = len(problems)
+        problems.append([relative + ("/" if segments[-1].endswith("/") else ""), number, line, 0])
+    return [(ref, "見つからない（ツリー図。図の上の行からつないだパス。探した場所：%s）%s" % (
+        _places(root, roots, ref), "。この下の %d 行も、見つからない" % below if below else ""), number, line)
+        for ref, number, line, below in problems]
 
 
 def _link_target(target):
@@ -504,7 +615,12 @@ def _json_commands(path, kind):
 
 
 def broken_refs(root, texts, files=None):
-    """D2：決まりに書かれた参照のうち、参照先が見つからないもの。
+    """D2（版13から）。_broken の今の行。"""
+    return _broken(root, texts, files)[0]
+
+
+def _broken(root, texts, files=None):
+    """D2：決まりに書かれた参照のうち、参照先が見つからないもの。(今の行, 版12までの行) を返す。
 
     confirmed が真（断定）：Kiro やツールが機械的に読む書き方。Kiro のファイル参照（#[[file:…]]、
     #[[folder:…]]）、Markdown のリンク、hook のコマンド、エージェント定義の resources と許可するコマンド。
@@ -512,18 +628,21 @@ def broken_refs(root, texts, files=None):
     参照なのか、例・使わない手順・これから作る場所なのかは、文脈を読まないと決まらない。
     行の文面を添えて出し、振り返りのエージェントが読んで決める。
     ユーザー共通の steering は、Kiro のファイル参照だけを見る（基準が ~/.kiro/steering/ と決まっているため）。
+    版13から、コードブロックの中のツリー図は、行ごとに確かめず、図の上の行からつないだパスで確かめる（#41。
+    _tree_problems）。版12までのレポートの検査には、そのころの行（ツリー図も行ごと）を使う（aggregate.as_version）。
     """
-    found, cache, seen = [], {} if files is None else {"files": files}, set()
+    current, legacy, cache = [], [], {} if files is None else {"files": files}
+    seen = (set(), set())
 
-    def add(shown, ref, reason, confirmed, number=None, line=None):
+    def add(shown, ref, reason, confirmed, number=None, line=None, where=(True, True)):
         key = "D2:%s:%s" % (shown, ref)
-        if key in seen:
-            return
-        seen.add(key)
         row = {"key": key, "path": shown, "ref": mask(ref), "reason": reason, "confirmed": confirmed}
         if number is not None:
             row.update(line=number, text=mask(_around(line, ref)))
-        found.append(row)
+        for wanted, rows, keys in zip(where, (current, legacy), seen):
+            if wanted and key not in keys:
+                keys.add(key)
+                rows.append(dict(row))
 
     for shown, path, kind, scope in texts:
         if kind in ("hooks", "agent"):
@@ -532,7 +651,7 @@ def broken_refs(root, texts, files=None):
                     for ref, reason in broken_references(root, command, [], cache, "参照先が無い", strict=True):
                         add(shown, ref, reason, True)
             continue
-        spans, refs = _scan(_read(path) or "")
+        spans, refs, trees = _scan(_read(path) or "")
         for number, how, target, line in refs:
             if scope == "project" or how != "link":
                 problem = _explicit(root, path, kind, scope, how, target)
@@ -540,10 +659,14 @@ def broken_refs(root, texts, files=None):
                     add(shown, problem[0], problem[1], True, number, line)
         if scope != "project":
             continue   # ユーザー共通の文書の中のコードは、どのリポジトリを指すか決まらない
+        drawn = {number for tree in trees for number in tree["lines"]}
         for number, span, line in spans:
             for ref, reason in broken_references(root, span, [path.parent], cache):
-                add(shown, ref, reason, False, number, line)
-    return found
+                add(shown, ref, reason, False, number, line, where=(number not in drawn, True))
+        for tree in trees:
+            for ref, reason, number, line in _tree_problems(root, tree, [path.parent], cache):
+                add(shown, ref, reason, False, number, line, where=(True, False))
+    return current, legacy
 
 
 def _normalize(line):
@@ -644,7 +767,10 @@ def diagnose(root, config, hooks_by_name):
     """D1〜D3 と D5。ファイルだけから決まる。"""
     files = harness.repo_files(root)
     texts = harness_texts(root, files)
-    return {"unloaded": unloaded_steering(texts, files), "broken": broken_refs(root, texts, files),
+    broken, broken_v12 = _broken(root, texts, files)
+    # broken_v12：版12までのレポートの検査に使う D2 の行（ツリー図も行ごと）。今の行と同じなら持たない。
+    return {"unloaded": unloaded_steering(texts, files), "broken": broken,
+            "broken_v12": None if broken_v12 == broken else broken_v12,
             "duplicates": duplicates(texts), "sensors": sensors(root, files, config, hooks_by_name)}
 
 

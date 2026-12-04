@@ -40,8 +40,10 @@ ERROR_TYPE = re.compile(r"^\d{4}-\d\d-\d\dT\S+\s+([A-Za-z_][\w.]*)\s*:")   # rec
 TRACEBACK = "Traceback (most recent call last)"
 # スクリプトが節に書く行の書き出し。控えが無く、骨組みを作り直せないときも、エージェントが書いた行と見分ける。
 PREAMBLE = "この節は `/kiroku-retro --debug` のときだけ作ります。"
+HEALTH_LINE = "- 記録の健康診断の欠け："   # 版11から、記録の健康診断に欠けがあるとき、スクリプトが書く行の書き出し
 SCRIPT_LINES = (PREAMBLE, "次は、スクリプトが記録から書いたものです。", "- 環境：", "- Kiro の版：",
-                "- この振り返りで失敗したシェル実行", "  - index ", "- 記録フックのエラー（骨組みを作った時点まで）")
+                "- この振り返りで失敗したシェル実行", "  - index ", "- 記録フックのエラー（骨組みを作った時点まで）",
+                HEALTH_LINE)
 NOT_RUN = {"tool_denied": "権限の規則で拒否", "tool_cancelled": "取り消し", "tool_timeout": "タイムアウト"}
 CLIP = 200   # 骨組みに写すコマンドとエラーの行の、文字数の上限（表示の幅。判定には使わない）
 
@@ -159,7 +161,7 @@ def lines(found):
                    % len(failures))
         out += ["  - index %d `%s`：%s" % (row["index"], row["command"], row["result"]) for row in failures]
     if found.get("health"):   # 版11から。控えに無い以前のレポートには、この行は無い
-        out.append("- 記録の健康診断の欠け：%s。kiroku の不具合か、設定や作業のしかた（ワークツリーなど）による"
+        out.append(HEALTH_LINE + "%s。kiroku の不具合か、設定や作業のしかた（ワークツリーなど）による"
                    "可能性があります（上の「記録の健康診断」）。" % "。".join(found["health"]))
     errors = found["errors"]
     if errors["lines"]:
@@ -208,14 +210,17 @@ def _quote(value):
     return value[start + 1:end] if 0 <= start < end else None
 
 
-def validate(root, text, fixed, end_line):
+def validate(root, text, fixed, end_line, explain_health=False):
     """(不一致, 知らせ) を返す。デバッグの節が無ければ、何も確かめない。
 
     fixed は、骨組みのスクリプトが書いた行（エージェントが書いた部分を見分けるのに使う）。
+    explain_health は、版13から（#41）。スクリプトが書いた行に記録の健康診断の欠けがあるのに、不具合の候補が
+    「なし」だけなら、不一致にする。欠けの原因の見立てと根拠、確かめ方を、候補として書かせるため（SKILL.md 手順7）。
     """
     body = section(text, end_line)
     if body is None:
         return [], []
+    gaps = any(line.startswith(HEALTH_LINE) for line in body)
     written = [line for line in body if line.strip() and line.rstrip() not in fixed
                and not line.startswith(SCRIPT_LINES)]
     bugs, current = [], None
@@ -235,6 +240,10 @@ def validate(root, text, fixed, end_line):
                 current["files"] += 1
     if not bugs:
         if all(line.strip().startswith("なし") for line in written):
+            if gaps and explain_health:
+                return ["記録の健康診断に欠けがあります（スクリプトが書いた「記録の健康診断の欠け」の行）。欠けの原因の"
+                        "見立てと根拠、確かめ方を、`### B<番号>. ` の見出しで書いてください。原因が分からないときは、"
+                        "根拠に「原因は分からない」と書き、確度を「推定」にします。「なし」だけにはしません。"], []
             return [], []
         return ["kiroku の不具合の候補は、`### B<番号>. ` の見出しで書いてください。無ければ「なし」と書きます。"], []
     errors, notices, outputs = [], [], None

@@ -190,7 +190,7 @@ class QuestionTest(test_skeleton.SkeletonBase):
         self.assertEqual(code, 0, out)
         # 版5までのレポートは、作ったときの規則のまま（集約の出力に無いパスは、手がかりにならない）。
         path, filled = self.written(self.answered("はい"), clued)
-        done = self.check(path, filled.replace(skeleton.MARK, "<!-- kiroku-report:5 -->"))
+        done = self.check(path, test_skeleton.earlier(filled, 5))
         self.assertEqual(done.returncode, 1, done.stdout)
         self.assertIn("手がかりの無い一般的な質問はしません", done.stdout)
 
@@ -257,6 +257,49 @@ class QuestionTest(test_skeleton.SkeletonBase):
         listing = self.cli("list", script=LEDGER).stdout
         self.assertIn("%s#P1" % path.stem, listing)
         self.assertNotIn("Q1", listing)
+
+    def test_unanswered_questions_are_apart_and_asked_again_up_to_the_limit(self):
+        """#41 の2：答えの無かった質問は「前回までの回答」に入れず、分けて出し、今回も当てはまるなら聞き直す。
+
+        設計（questions-and-debug-design.md の 4.6）は「未回答の質問は、今回も当てはまるなら、もう一度聞いてよい」。
+        版12までは、未回答も答えと同じ形で並べ、「新しい観測が無ければ、同じことを聞き直しません」と書いていた。
+        """
+        silent = QUESTION.replace("- 回答：a（見立てのとおり）\n- 引用（回答）：「はい」\n", "- 回答：未回答\n")
+        path, filled = self.written(self.answered("はい"), silent)
+        self.assertEqual(self.check(path, filled).returncode, 0)
+        data = aggregate.aggregate(self.root)
+        self.assertEqual([(r["id"], r["asked"], r["reask"]) for r in data["unanswered"]], [(path.stem + "#Q1", 1, True)])
+        text = aggregate.render(data)
+        self.assertNotIn("## 前回までの回答", text)
+        self.assertIn("## 答えの無かった質問（1 件）", text)
+        self.assertIn("今回も当てはまるなら、もう一度聞きます。", text)
+        self.assertIn("- `%s#Q1` 作業の終わりに、テストを自動で実行する仕組みを使うか：答えの無かった回 1"
+                      "（聞き直す。反映：P1 を出した）" % path.stem, text)
+        # 続けて2回（question_reask_max の既定）答えが無ければ、聞き直さない。出すのは、いちばん新しい回だけ
+        later = path.with_name(path.stem + "59.md")
+        later.write_text(filled, encoding="utf-8")
+        data = aggregate.aggregate(self.root)
+        self.assertEqual([(r["id"], r["asked"], r["reask"]) for r in data["unanswered"]], [(later.stem + "#Q1", 2, False)])
+        self.assertIn("答えの無かった回 2（聞き直さない。", aggregate.render(data))
+        self.setting("question_reask_max", 3)
+        self.assertTrue(aggregate.aggregate(self.root)["unanswered"][0]["reask"])
+        self.setting("question_reask_max", 0)
+        data = aggregate.aggregate(self.root)
+        self.assertFalse(data["unanswered"][0]["reask"])
+        self.assertIn("設定（question_reask_max）が 0 なので、聞き直しません。", aggregate.render(data))
+        # 次の回で答えがあれば、答えの無かった質問から外れ、前回までの回答に出る
+        answered = path.with_name(path.stem + "59-2.md")
+        answered.write_text(filled.replace("- 回答：未回答\n", "- 回答：a（見立てのとおり）\n- 引用（回答）：「はい」\n"),
+                            encoding="utf-8")
+        data = aggregate.aggregate(self.root)
+        self.assertEqual(data["unanswered"], [])
+        self.assertIn("## 前回までの回答（1 件）", aggregate.render(data))
+        # 手がかりの違う質問は、別の問いとして数える
+        other = path.with_name(path.stem + "59-3.md")
+        other.write_text(filled.replace("`tool:make test`", "`D2:.kiro/steering/build.md:make build`", 1),
+                         encoding="utf-8")
+        self.assertEqual([(r["id"], r["asked"]) for r in aggregate.aggregate(self.root)["unanswered"]],
+                         [(other.stem + "#Q1", 1)])
 
     def test_drafts_are_not_read_for_previous_answers(self):
         path, text = self.new_report()

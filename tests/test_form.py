@@ -224,7 +224,7 @@ class FormReportTest(SkeletonBase):
         path, text = self.new_report()
         filled = self.filled(text, self.STEERING, self.OBSERVED_BODY)
         self.assertEqual(self.check(path, filled).returncode, 1)
-        earlier = filled.replace(skeleton.MARK, "<!-- kiroku-report:11 -->")
+        earlier = test_skeleton.earlier(filled, 11)
         done = self.check(path, earlier)
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertNotIn("案の形：", done.stdout)

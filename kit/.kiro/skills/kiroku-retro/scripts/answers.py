@@ -228,10 +228,14 @@ def previous(root, before=None):
     """書き終えたレポートの「利用者に確かめたこと」。新しいレポートが先。
 
     before を渡すと、その名前より前のレポートだけを読む（検査するレポート自身と、その後のものを除く）。
+    unanswered は、回答が「未回答」のもの（「後で」なども、SKILL.md の手順5で「未回答」と書く）。
+    key は、同じ問いを見分ける組（手がかりにバッククォートで書いた値。無ければ問いの文）。
     """
     directory = os.path.join(root, ".kiro", "kiroku", "data", "reports")
     try:
-        names = sorted((n for n in os.listdir(directory) if n.endswith(".md")), reverse=True)
+        # 名前（拡張子を除く）で並べる。拡張子を含めると、同じ秒の `-2` が、元の名前より古い側に並ぶ。
+        # 答えの無かった質問（unanswered）は、新しい回の答えで閉じるので、並びの誤りが数を変える（#41）。
+        names = sorted((n for n in os.listdir(directory) if n.endswith(".md")), key=lambda n: n[:-3], reverse=True)
     except OSError:
         return []
     rows = []
@@ -248,7 +252,35 @@ def previous(root, before=None):
         body = section(text)
         for question in parse(body) if body is not None else []:
             fields = question["fields"]
+            answer = fields.get("回答") or "記載なし"
+            clues = tuple(sorted(set(re.findall(r"`([^`]+)`", fields.get("手がかり") or ""))))
             rows.append({"id": "%s#%s" % (name[:-3], question["number"]), "report": name[:-3],
                          "number": question["number"], "title": question["title"],
-                         "answer": fields.get("回答") or "記載なし", "reflected": fields.get("反映") or "記載なし"})
+                         "answer": answer, "reflected": fields.get("反映") or "記載なし",
+                         "unanswered": answer.startswith(UNANSWERED), "key": list(clues or (question["title"],))})
     return rows
+
+
+def unanswered(rows, limit):
+    """答えの無かった質問（#41）。同じ問い（key）は、いちばん新しいものだけを出す。新しいレポートが先。
+
+    設計（docs/retro/questions-and-debug-design.md の 4.6）は「未回答の質問は、今回も当てはまるなら、もう一度
+    聞いてよい」とする。いちばん新しい回に答えがあった問いは出さない（「前回までの回答」に出る）。
+    asked は、最後に答えがあった回より後に、答えが無いまま聞いたレポートの数。limit（設定の question_reask_max）
+    に達した問いは、聞き直さない（reask が偽）。limit が None なら、上限なし。
+    """
+    latest, reports, closed = {}, {}, set()
+    for row in rows:
+        key = tuple(row["key"])
+        if key in closed:
+            continue
+        if not row["unanswered"]:
+            closed.add(key)
+            continue
+        latest.setdefault(key, row)
+        reports.setdefault(key, set()).add(row["report"])
+    found = []
+    for key, row in latest.items():
+        asked = len(reports[key])
+        found.append(dict(row, asked=asked, reask=limit is None or asked < limit))
+    return found

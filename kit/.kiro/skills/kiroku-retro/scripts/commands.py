@@ -6,6 +6,7 @@ heredoc・展開・パイプ・複合構文は推測せず None を返す。
 解釈できない入力は捨てない。集約の見出し（key）は最初の区切りまで、
 テストの検出（test_match）はコマンドの文面での照合に落とす。
 """
+import hashlib
 import os
 import re
 import shlex
@@ -255,7 +256,8 @@ def split(text):
 
     戻り値は、部分の一覧。部分は {"words": [(語, 確かな語か)], "writes": [書き込む先], "stdin": 標準入力に
     何かを渡すか（heredoc、here-string、`<`）, "before": 直前の区切り（最初は None、改行は "\\n"）,
-    "nested": 置換（`$(…)` など）の中か, "header": for・case などの頭か, "opaque": 中を読めなかったか}。
+    "nested": 置換（`$(…)` など）の中か, "header": for・case などの頭か, "opaque": 中を読めなかったか,
+    "heredoc": heredoc で中身を渡すか, "bodies": heredoc の中身（文字列の一覧。コマンドとしては読まない）}。
     リダイレクトとその先は、語に入れない。予約語（if、then、do、! など）は外す。
     閉じない引用や heredoc は、入力の終わりまでを読む（捨てない）。置換の中の部分は、最後に並べる。
     """
@@ -267,19 +269,20 @@ def split(text):
 class _Lexer:
     def __init__(self, text, depth, heredocs=None):
         self.text, self.i, self.depth = text, 0, depth
-        self.parts, self.nested, self.closing = [], [], None
-        self.heredocs = [] if heredocs is None else heredocs   # [(区切りの語, 行頭のタブを除くか)]
+        self.parts, self.nested, self.closing, self.current = [], [], None, None
+        self.heredocs = [] if heredocs is None else heredocs   # [(区切りの語, 行頭のタブを除くか, 書いた部分)]
 
     @staticmethod
     def _part(before):
         return {'words': [], 'raw': [], 'writes': [], 'stdin': False, 'before': before, 'nested': False,
-                'header': False, 'opaque': False}
+                'header': False, 'opaque': False, 'heredoc': False, 'bodies': [], 'in_header': False}
 
     def run(self, closing):
         """入力の終わりか、閉じる文字（closing）まで読む。"""
         part, paren, self.closing = self._part(None), 0, closing
         text = self.text
         while True:
+            self.current = part   # 置換の中の部分が、どの部分の語に書かれたか（for の頭か）を見るのに使う
             while self.i < len(text) and (text[self.i] in ' \t\r' or text.startswith('\\\n', self.i)):
                 self.i += 2 if text[self.i] == '\\' else 1
             if self.i >= len(text):
@@ -341,15 +344,19 @@ class _Lexer:
         return self._part(operator)
 
     def _bodies(self):
-        """改行の後に、その行で始めた heredoc の中身を読み飛ばす。"""
+        """改行の後に、その行で始めた heredoc の中身を読む。コマンドとしては読まず、heredoc を書いた部分の
+        bodies に足す（失敗の見出しが、中身の識別値を作るのに使う）。"""
         while self.heredocs:
-            delimiter, tabs = self.heredocs.pop(0)
+            delimiter, tabs, owner = self.heredocs.pop(0)
+            body = []
             while self.i < len(self.text):
                 end = self.text.find('\n', self.i)
                 line = (self.text[self.i:] if end < 0 else self.text[self.i:end]).rstrip('\r')
                 self.i = len(self.text) if end < 0 else end + 1
                 if (line.lstrip('\t') if tabs else line) == delimiter:
                     break
+                body.append(line.lstrip('\t') if tabs else line)
+            owner['bodies'].append('\n'.join(body))
 
     def _redirect(self, part, operator):
         while self.i < len(self.text) and self.text[self.i] in ' \t':
@@ -359,8 +366,8 @@ class _Lexer:
             return   # 先の無いリダイレクト（解釈できない入力）。何も書かないとみなす
         literal, certain, raw = self._word()
         if operator in ('<<', '<<-'):
-            self.heredocs.append((literal, operator == '<<-'))
-            part['stdin'] = True
+            self.heredocs.append((literal, operator == '<<-', part))
+            part['stdin'] = part['heredoc'] = True
         elif operator in ('<<<', '<'):
             part['stdin'] = True
         elif operator == '<&' or (operator == '>&' and re.fullmatch(r'\d+-?|-', literal)):
@@ -466,7 +473,12 @@ class _Lexer:
         return text[start:self.i]
 
     def _substitute(self, closing):
-        """置換の中を、別のコマンドとして読む。深すぎるときは、中を読まずに「解釈できない」部分にする。"""
+        """置換の中を、別のコマンドとして読む。深すぎるときは、中を読まずに「解釈できない」部分にする。
+
+        for・case などの頭に書いた置換（`for x in $(seq 3)`）の中の部分には、in_header を付ける。
+        """
+        owner = self.current
+        header = owner is not None and next((r for r in owner.get('raw', ()) if r not in RESERVED), None) in HEADERS
         inner = _Lexer(self.text, self.depth + 1, self.heredocs)
         inner.i = self.i
         if self.depth + 1 > MAX_DEPTH:
@@ -479,13 +491,14 @@ class _Lexer:
                     depth = 0
                 inner.i += 1
             part = self._part(None)
-            part.update(opaque=True, nested=True)
+            part.update(opaque=True, nested=True, in_header=header)
             del part['raw']
             self.nested.append(part)
         else:
             inner.run(closing)
             for part in inner.parts + inner.nested:
                 part['nested'] = True
+                part['in_header'] = part['in_header'] or header
                 self.nested.append(part)
         self.i = inner.i
 
@@ -505,37 +518,86 @@ def _heading(words):
                     for text, certain in words)
 
 
-def failure_key(command, _depth=0):
-    """版11からの、失敗をまとめる見出し。
+# 版13からの失敗の見出し（#41）。版11〜版12の見出しは commands_v12.py に残してある（台帳の対象の型を、
+# そのころの見出しで数えるため）。split で読むので、改行・heredoc・置換の中を読める。
+# heredoc や改行を含む -c・-e でスクリプトを渡す実行は、版12まで、中身が違ってもプログラム名だけの見出し
+# （`python3 -`、`node -e 'const`）にまとまり、回数の多い1つの型に見えた。似た実装の Sentry
+# （docs.sentry.io の Event grouping と Fingerprint rules。2026-12 に確認）は、同じ指紋（fingerprint）の
+# イベントだけを1つの問題にまとめる。ここでも、インタープリターに渡したスクリプトの中身は、中身の識別値で
+# 分け、同じ中身の失敗だけを1つの型にする。コードではない引数（git commit -m のメッセージなど）の改行を含む
+# 値は、識別値を付けずに … にする（同じコマンドの失敗として、まとめたままにする）。
+INTERPRETER = re.compile(r'(?:python|pypy)(?:\d+(?:\.\d+)*)?(?:\.exe)?|node(?:js)?|ruby|perl|php|bun|deno|R|Rscript'
+                         r'|lua(?:jit)?|osascript|pwsh|powershell|g?awk|mawk|nawk|jq|psql|mysql|sqlite3|duckdb')
+CONDITIONS = {'[', '[[', 'test'}   # if の条件など。偽で終わることは失敗ではないので、ほかに無いときだけ見出しにする
+# 中身の識別値（SHA-256 の16進）の桁数。見出しは台帳の対象の型になるので、設定では変えない
+# （変えると、採用した案の対象の型が数えられなくなる）。
+DIGEST_CHARS = 8
 
-    つないだコマンドは部分に分け、先頭の代入と前置き（env、timeout、nohup、setsid、time、nice）を外し、
-    作業場所や環境を整えるだけの部分（cd、export、sleep など）を飛ばした、最初の部分の語の並び。
-    リダイレクトは除く。`sh -c '…'` は中のコマンドで作る。代入の値は見出しに入れない。
-    解釈できない入力は、先頭の作業場所の指定と代入を外した、先頭の3語でまとめる。
+
+def _digest(text):
+    return hashlib.sha256(text.replace('\r\n', '\n').encode('utf-8', 'replace')).hexdigest()[:DIGEST_CHARS]
+
+
+def _shown(rest, part):
+    """部分の語の並びを、失敗の見出しにする（版13から）。
+
+    改行を含む引数と heredoc の中身は、本文を見出しに出さない。インタープリター（python、node など）に
+    渡したものは、中身の識別値を付けて分ける（`node -e …（中身 1a2b3c4d）`、`python3 - <<…（中身 …）`）。
     """
-    text = (command or '').replace('\\\n', ' ')
-    line = text.split('\n', 1)[0]
-    segments = _segments(line)
-    if segments is None:
-        rest = re.sub(r'^\s*(?:(?:cd\s+\S+|export\s+[^;&|]*)\s*(?:&&|;)\s*)+', '', line)
-        words = rest.split()
-        while words and ASSIGNMENT.match(words[0]):
-            words.pop(0)
-        return ' '.join(_hide(word) for word in words[:3])[:60]
-    setup = None
-    for _, words in segments:
-        rest = _unwrap(words)
-        if not rest:
-            continue
-        program = _program(rest)
-        if program in SHELLS and _depth < 2 and len(rest) >= 3 and rest[1][0] in ('-c', '-lc', '-ec') \
-                and rest[2][1]:
-            return failure_key(rest[2][0], _depth + 1)
-        if program in SETUP:
-            setup = setup or rest
-            continue
-        return _heading(rest)
-    return _heading(setup) if setup else ' '.join(line.split()[:3])[:60]
+    code = INTERPRETER.fullmatch(_program(rest) or '') is not None
+    words = [(('…（中身 %s）' % _digest(text) if code else '…'), False) if '\n' in text else (text, certain)
+             for text, certain in rest]
+    heading = _heading(words)
+    if part['heredoc']:
+        heading += ' <<…（中身 %s）' % _digest('\n'.join(part['bodies'])) if code else ' <<…'
+    return heading
+
+
+def _shell_input(rest, part):
+    """シェルに渡したコマンドの文字列。`sh -c '…'`（-c、-lc、-ec）か、heredoc で渡した中身。無ければ None。"""
+    if len(rest) >= 3 and rest[1][0] in ('-c', '-lc', '-ec') and rest[2][1]:
+        return rest[2][0]
+    if part['heredoc'] and all(text.startswith('-') for text, _ in rest[1:]):
+        return '\n'.join(part['bodies'])   # `bash <<'EOF'`、`sh -s <<EOF`：中身をシェルが読んで実行する
+    return None
+
+
+def failure_key(command, _depth=0):
+    """版13からの、失敗をまとめる見出し（#41）。
+
+    split で部分に分ける。部分の先頭の代入（展開を含む値も）と前置き（env、timeout、nohup、setsid、time、nice）を
+    外し、作業場所や環境を整えるだけの部分（cd、export、sleep など）、条件（[、test）、for・case などの頭を飛ばした、
+    最初の部分の語の並び。置換の外の部分を先に見て、無ければ置換の中（for の頭の中は除く）、それも無ければ
+    作業場所や条件の部分を使う。`COUNT=$(ls | wc -l); node …` は node、`V=$(git rev-parse HEAD)` は git、
+    `for x in $(seq 3); do make $x; done` は make になる。リダイレクトは除く。`sh -c '…'` と、heredoc で中身を
+    渡したシェルは、中のコマンドで作る。代入の値は見出しに入れない。heredoc と、改行を含む引数は、本文を出さない。
+    """
+    parts = split(command)
+    later = []
+    for inside in (False, True):
+        for part in parts:
+            if part['nested'] != inside or part['header'] or part['opaque'] or part['in_header']:
+                continue
+            words = part['words']
+            index = 0
+            while index < len(words) and ASSIGNMENT.match(words[index][0]):
+                index += 1
+            rest = _unwrap(words[index:])
+            if not rest:
+                continue
+            program = _program(rest)
+            if program in SHELLS and _depth < 2:
+                inner = _shell_input(rest, part)
+                if inner is not None:
+                    return failure_key(inner, _depth + 1)
+            if program in SETUP or program in CONDITIONS:
+                later.append((rest, part))
+                continue
+            return _shown(rest, part)
+    if later:
+        return _shown(*later[0])
+    words = (command or '').split()
+    return ' '.join(_hide(word) for word in words[:3])[:60]
 
 
 def no_match(command, exit_code):

@@ -52,6 +52,7 @@ import notes  # noqa: E402
 import ledger  # noqa: E402
 import excerpt  # noqa: E402
 import commands  # noqa: E402
+import commands_v12  # noqa: E402
 import reportcheck  # noqa: E402
 import skeleton  # noqa: E402
 import citations  # noqa: E402
@@ -253,16 +254,68 @@ def since_last(root):
     （unread が 0 でない）なら、読み残しを落とさないよう、その始まり（since）から読む。
     レポートが無い、検証値を読めないときは None（すべて。記録の始まりは aggregate の clamp が当てる）。
     """
+    facts = latest_facts(root)
+    if not facts:
+        return None
+    bound = facts.get("since") if facts.get("unread") else facts.get("until")
+    return excerpt.parse_time(bound) if isinstance(bound, str) else None
+
+
+def latest_facts(root):
+    """書き終えた最新のレポートの検証値。レポートが無い、検証値を読めないときは None。"""
     name = ledger.latest_report(root)
     if not name:
         return None
     try:
         with open(os.path.join(root, ".kiro", "kiroku", "data", "reports", name + ".md"), encoding="utf-8") as handle:
-            facts = reportcheck.extract(handle.read())
+            return reportcheck.extract(handle.read())
     except (OSError, UnicodeError, ValueError):
         return None
-    bound = facts.get("since") if facts.get("unread") else facts.get("until")
-    return excerpt.parse_time(bound) if isinstance(bound, str) else None
+
+
+PERIOD_END = "retro_period_end"   # state のキー。{振り返りのセッション: 期間の終わり}（#41）
+
+
+def retro_session():
+    """振り返りをしているセッション（KIRO_SESSION_ID）。Kiro の外や、形の違う値なら None。"""
+    session = os.environ.get("KIRO_SESSION_ID")
+    return session if session and re.fullmatch(r"[A-Za-z0-9._-]+", session) else None
+
+
+def period_end(root, starting, now):
+    """この振り返りの期間の終わり（#41）。控えを使わないときは None（これまでどおり、実行した時刻で切る）。
+
+    振り返りは、手順1の集約から骨組みを作るまでに、何度も集約を動かす。その間に利用者が別の会話で発話すると、
+    手順1で見せた未読の数と、骨組みの検証値が食い違い、未読が残ったレポートの次の回は、同じ期間を読み直す。
+    そこで、手順1の集約（starting。--require-agent を付け、--new-report・--check-report・--session・--section を
+    付けない実行）で、その時刻を state に控え、同じセッションのほかの集約（骨組みを含む）は、その時刻で切る。
+    その後の発話は、次の回に読む。控えは、骨組みを作ったら消す（new_report）。前回の振り返りが途中で終わって
+    控えが残っていても、次の手順1で作り直す。控えは振り返りのセッションごとに持つので、別のセッションの
+    振り返りの控えは使わない。KIRO_SESSION_ID の無い環境（Kiro の外、IDE は未検証）では、控えを使わない。
+    書き終えた最新のレポートが、控えの時刻か、その後までを読んでいるとき（別の振り返りが、その後にレポートを
+    作った）は、控えが古いので使わない。期間の始まりと比べると、`--since 14d` のように控えの時刻から数える
+    指定では、古い控えを見分けられない。
+    """
+    session = retro_session()
+    if not session:
+        return None
+    data_dir = os.path.join(root, ".kiro", "kiroku", "data")
+    if starting:
+        with recording_lock(data_dir):
+            state = load_state(data_dir)
+            held = state.get(PERIOD_END) if isinstance(state.get(PERIOD_END), dict) else {}
+            held[session] = now.isoformat()
+            state[PERIOD_END] = held
+            save_state(data_dir, state)
+        return now
+    held = load_state(data_dir).get(PERIOD_END)
+    value = held.get(session) if isinstance(held, dict) else None
+    moment = excerpt.parse_time(value) if isinstance(value, str) else None
+    if moment is None or moment > now:
+        return None
+    facts = latest_facts(root)
+    covered = excerpt.parse_time(facts["until"]) if facts and isinstance(facts.get("until"), str) else None
+    return None if covered is not None and covered >= moment else moment
 
 
 def parse_bound(text, now):
@@ -688,8 +741,16 @@ def command_key(command):
 
 @functools.lru_cache(maxsize=8192)
 def failure_key(command):
-    """版11からの失敗の見出し（commands.failure_key）。前置き、作業場所の指定、代入の値を除く。"""
+    """版13からの失敗の見出し（commands.failure_key）。前置き、作業場所の指定、代入の値を除き、heredoc や
+    改行を含む -c・-e で渡したスクリプトは中身の識別値で分ける（#41）。"""
     return commands.failure_key(mask(command or ""))
+
+
+@functools.lru_cache(maxsize=8192)
+def failure_key_v12(command):
+    """版11〜版12の失敗の見出し（commands_v12.failure_key）。そのころのレポートの検査（as_version）と、
+    その対象の型の追跡に使う。"""
+    return commands_v12.failure_key(mask(command or ""))
 
 
 def no_match(event):
@@ -835,12 +896,17 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         if kind in ("tool", "denied", "cancelled", "timeout"):
             wanted = {short: name for name, short, _ in TOOL_KINDS}[kind]
             matching = [e for e in all_events if e.get("type") == wanted]
-            if report_version(report) >= 11:
-                # 版11からの見出し。失敗でない終了（grep の一致なしなど）は数えない。
-                styled = [e for e in matching if failure_key(e.get("command")) == name]
-                if styled or not any(command_key(e.get("command")) == name for e in matching):
-                    return [e["_time"] for e in styled if not no_match(e)]
-                # 版10までの見出しのまま引き継いだ案（利用者が引き継ぐと答えた案）。そのころの数え方で数える。
+            version = report_version(report)
+            if version >= 11:
+                # 版11からの見出し。失敗でない終了（grep の一致なしなど）は数えない。版13で見出しの作り方を変えた
+                # （#41）ので、版12までのレポートの対象の型は、そのころの見出しで数える。引き継いだ案（利用者が
+                # 引き継ぐと答えた案）は、元のレポートの見出しのままなので、新しい見出しに当たらなければ、
+                # 以前の見出しで探す。
+                for keyed in ((failure_key, failure_key_v12) if version >= 13 else (failure_key_v12,)):
+                    styled = [e for e in matching if keyed(e.get("command")) == name]
+                    if styled:
+                        return [e["_time"] for e in styled if not no_match(e)]
+                # 版10までの見出しのまま引き継いだ案。そのころの数え方で数える。
                 return [e["_time"] for e in matching if command_key(e.get("command")) == name]
             exact = [e['_time'] for e in matching if command_key(e.get('command')) == name]
             if ledger.current_keys(root, report):
@@ -895,13 +961,15 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         + ([min(a["ts"] for a in approval_answers)] if approval_answers else [])   # 承認はログから読む
 
     def renamed(target, report):
-        """版10までの見出しで書かれた対象の型が、今の見出しでは何になるか（表示だけに使う）。"""
+        """版12までの見出しで書かれた対象の型が、今の見出しでは何になるか（表示だけに使う）。"""
         kind, _, name = (target or "").partition(":")
-        if kind not in ("tool", "denied", "cancelled", "timeout") or report_version(report) >= 11:
+        version = report_version(report)
+        if kind not in ("tool", "denied", "cancelled", "timeout") or version >= 13:
             return []
         wanted = {short: name for name, short, _ in TOOL_KINDS}[kind]
+        old = failure_key_v12 if version >= 11 else command_key
         now = sorted({failure_key(e.get("command")) for e in all_events
-                      if e.get("type") == wanted and command_key(e.get("command")) == name and not no_match(e)})
+                      if e.get("type") == wanted and old(e.get("command")) == name and not no_match(e)})
         return [] if now == [name] else ["%s:%s" % (kind, key) for key in now]
 
     adopted, rejected = ledger.tracking(root, occurrences, min(starts) if starts else None,
@@ -973,6 +1041,7 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
     # 版11からの見出しで、失敗でない終了（grep の一致なしなど）を除いてまとめる。
     # 版10までのレポートの検査には、そのころの見出しで、除かずにまとめたもの（_v10）を使う（as_version）。
     grouped_tools = group_tools(events, failure_key, skip=no_match)
+    grouped_tools_v12 = group_tools(events, failure_key_v12, skip=no_match)   # 版11〜版12のレポートの検査に使う
     grouped_tools_v10 = group_tools(events, command_key)
 
     def finish(entries):
@@ -994,6 +1063,7 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
     candidates, excluded = fix_candidates(repo, writes, prompts.shell_calls(
         root, known, min(e["_time"] for e in writes)) if writes else [], place_repo)
     grouped_unrecorded = group_unrecorded(calls, failure_key)
+    grouped_unrecorded_v12 = group_unrecorded(calls, failure_key_v12)   # 版11〜版12のレポートの骨組みの行に使う
     grouped_unrecorded_v10 = group_unrecorded(calls, command_key)   # 版10までのレポートの骨組みの行に使う
     first = all_events[0]["_time"] if all_events else None
     log_only = [s for s in session_rows if not s["recorded"]]
@@ -1020,6 +1090,7 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         "periods": periods,
         "test_failures": finish(grouped_tests.values()),
         "tool_failures": finish(grouped_tools.values()),
+        "tool_failures_v12": finish(grouped_tools_v12.values()),   # 版11〜版12のレポートの検査だけに使う（as_version）
         "tool_failures_v10": finish(grouped_tools_v10.values()),   # 版10までのレポートの検査だけに使う（as_version）
         "no_match_exits": sum(row["no_match"] for row in periods.values()),
         "health": recording_health(events, test_gaps, len(load_config(root)["tests"])),
@@ -1062,6 +1133,7 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         "rejected": rejected,
         "sessions": session_rows,
         "unrecorded_calls": finish(grouped_unrecorded.values()),
+        "unrecorded_calls_v12": finish(grouped_unrecorded_v12.values()),   # 版11〜版12のレポートの検査だけに使う
         "unrecorded_calls_v10": finish(grouped_unrecorded_v10.values()),   # 版10までのレポートの検査だけに使う
         "reading_plan": reading_plan(session_rows, load_config(root)["retro_read_chars"]),
         "fix_candidates": candidates,
@@ -1074,7 +1146,10 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
     result['one_step_max'] = count_setting(load_config(root), 'one_step_max')
     result['question_max'] = count_setting(load_config(root), 'question_max')
     # 以前のレポートで利用者に確かめたこと。同じことを聞き直さないために出す（検証値には入れない）。
+    # 答えの無かった質問は分けて出し、今回も当てはまるなら聞き直す（#41。設定の question_reask_max まで）。
     result['answers'] = answers.previous(root, before_report)
+    result['question_reask_max'] = count_setting(load_config(root), 'question_reask_max')
+    result['unanswered'] = answers.unanswered(result['answers'], result['question_reask_max'])
     return result
 
 
@@ -1095,6 +1170,11 @@ def render(data, show_prompts=False, section=None, cap=None):
 
     lines = ["# kiroku 集約", ""]
     lines.append("- 期間：%s 〜 %s" % (data["since"] or "最初", data["until"] or "現在"))
+    if data.get("held") == "start":
+        lines.append("- 期間の終わりを、この時刻に決めました。この振り返りのほかの集約と骨組みも、この時刻で切ります"
+                     "（その後の発話は、次の振り返りで読みます）。")
+    elif data.get("held"):
+        lines.append("- 期間の終わりは、この振り返りの最初の集約の時刻です。その後の発話は、次の振り返りで読みます。")
     if data.get("recording_start"):
         lines.append("- 記録の始まり：%s（reset.py でやり直した。これより前の記録と会話は数えない）"
                      % data["recording_start"])
@@ -1567,13 +1647,30 @@ def render_review(data, cap=None):
             lines.append("- `%s` %s（対象の型 `%s`）：期間内の発生 %s" % (
                 row["id"], row["title"], row["target"] or "記載なし", recent))
             lines += renamed_note(row)
-    if data.get("answers"):
-        lines += ["", "## 前回までの回答（%d 件）" % len(data["answers"]), "",
-                  "以前のレポートで、利用者に確かめたことです。新しい観測が無ければ、同じことを聞き直しません。"
+    replied = [row for row in data.get("answers") or [] if not row.get("unanswered")]
+    if replied:
+        lines += ["", "## 前回までの回答（%d 件）" % len(replied), "",
+                  "以前のレポートで、利用者が答えたことです。新しい観測が無ければ、同じことを聞き直しません。"
                   "使うときは「前回の回答（<レポート名>#Q1）による」と書きます。", ""]
-        answered, more = capped(data["answers"], cap, "review")
+        answered, more = capped(replied, cap, "review")
         for row in answered:
             lines.append("- `%s` %s：%s（反映：%s）" % (row["id"], row["title"], row["answer"], row["reflected"]))
+        lines += more
+    if data.get("unanswered"):
+        limit = data.get("question_reask_max")
+        rule = ("聞き直す回数の上限はありません（設定の question_reask_max）。" if limit is None else
+                "設定（question_reask_max）が 0 なので、聞き直しません。見立てのまま進めます（許可の候補は様子見）。"
+                if limit == 0 else
+                "同じ手がかりの質問に、続けて %d 回答えが無かったものは、聞き直さず、見立てのまま進めます"
+                "（許可の候補は様子見。設定の question_reask_max）。" % limit)
+        lines += ["", "## 答えの無かった質問（%d 件）" % len(data["unanswered"]), "",
+                  "以前のレポートで聞いて、答えが無かった（回答が「未回答」の）質問です。今回も当てはまるなら、"
+                  "もう一度聞きます。" + rule, ""]
+        waiting, more = capped(data["unanswered"], cap, "review")
+        for row in waiting:
+            lines.append("- `%s` %s：答えの無かった回 %d（%s。反映：%s）" % (
+                row["id"], row["title"], row["asked"], "聞き直す" if row["reask"] else "聞き直さない",
+                row["reflected"]))
         lines += more
     if data["rejected"]:
         lines += ["", "## 見送った案（%d 件）" % len(data["rejected"]), "",
@@ -1688,14 +1785,22 @@ def as_version(data, version):
     質問の手がかりになるので、版11までは一覧を無しにして、手がかりの照合を作ったときのままにする。
     版13で、承認の区分と見出しの作り方を変えた（前置きとシェルの -c を外す、改行・heredoc・リダイレクトを
     読む。#40）。許可の候補は検証値の対象の型に入るので、版12までは、そのころの区分と見出しでまとめたもの
-    （approvals_v12）で比べる。
+    （approvals_v12）で比べる。同じ版13で、失敗の見出しの作り方も変えた（heredoc や改行を含む -c・-e の
+    スクリプトを中身の識別値で分ける。#41）。版11〜版12は、そのころの見出しでまとめたもの（tool_failures_v12、
+    unrecorded_calls_v12）で比べる。D2 の候補（ツリー図をパスにして確かめる。#41）も、版12までは
+    そのころの候補（broken_v12）で比べる。
     """
     if version >= 13:
         return data
+    data = dict(data, tool_failures=data.get("tool_failures_v12", data["tool_failures"]),
+                unrecorded_calls=data.get("unrecorded_calls_v12", data["unrecorded_calls"]))
     if data.get("approvals_v12") is not None:
-        data = dict(data, approvals=data["approvals_v12"])
-        data["report_facts"] = reportcheck.facts(data)
-        data["burden"] = diagnose.burden(data)   # 対象の型から作るので、作り直す
+        data["approvals"] = data["approvals_v12"]
+    found = data.get("diagnostics")
+    if found and found.get("broken_v12") is not None:
+        data["diagnostics"] = dict(found, broken=found["broken_v12"])
+    data["report_facts"] = reportcheck.facts(data)
+    data["burden"] = diagnose.burden(data)   # 対象の型から作るので、作り直す
     if version >= 12:
         return data
     data = dict(data, mechanisms=[])
@@ -1866,6 +1971,10 @@ def new_report(root, data, with_debug=False):
         if session:
             made[chosen] = session
             state["report_sessions"] = made
+            # この振り返りの期間の終わりの控え（period_end）は、骨組みを作ったら使い終わり。次の回は作り直す。
+            held = state.get(PERIOD_END)
+            if isinstance(held, dict) and held.pop(session, None) is not None:
+                state[PERIOD_END] = held
         else:
             made.pop(chosen, None)
         save_state(data_dir, state)
@@ -1984,8 +2093,9 @@ def main(argv=None):
                 if debug.HEADING in body.splitlines():
                     if found is None:
                         notices.append("kiroku の不具合の候補の節は、控えが無いので、スクリプトが書いた行を照合していません。")
+                    # 版13から、健康診断の欠けがあるのに「なし」だけの節を通さない（#41）。
                     bugs, unverified = debug.validate(root, body, {l.rstrip() for l in expected.splitlines()},
-                                                      skeleton.FACTS_INTRO)
+                                                      skeleton.FACTS_INTRO, explain_health=form >= 13)
                     errors += bugs
                     notices += unverified
             # 版6から、比べたハーネスの表のファイルも、一歩先の案と質問の手がかりに書ける。
@@ -2013,11 +2123,18 @@ def main(argv=None):
             print('検証値、対象の型、スクリプトが書いた部分は記録と一致し、引用は元の会話・ファイルに実在します。'
                   '引用の解釈、本文の意味、提案の妥当性は別に確認してください。')
         return 1 if errors else 0
-    if args.since == "last":
-        since = since_last(root)
-    else:
-        since = parse_bound(args.since, now) if args.since not in ("all", "") else None
-    until = parse_bound(args.until, now) if args.until else now
+    # 期間の終わり。--until が無ければ、この振り返りの最初の集約で控えた時刻で切る（#41。period_end）。
+    starting = args.require_agent and not (args.new_report or args.session or args.section)
+    held = None if args.until else period_end(root, starting, now)
+    for moment in ((held, now) if held else (now,)):
+        if args.since == "last":
+            since = since_last(root)
+        else:
+            since = parse_bound(args.since, moment) if args.since not in ("all", "") else None
+        if since is None or moment is None or since < moment:
+            break   # 期間の始まりが控えの時刻より後（日時を直接指定した、など）なら、控えを使わない
+    held = held if moment is held else None
+    until = parse_bound(args.until, now) if args.until else moment
     if args.session:
         since = clamp(root, since)
         if args.user_chars < 1 or args.reply_chars < 1:
@@ -2033,6 +2150,8 @@ def main(argv=None):
         return
     data = aggregate(root, since, until, args.by, args.prompts,
                      args.prompt_offset, args.prompt_limit)
+    # 期間の終わりを、この回で控えたか（start）、控えから決めたか（held）。表示だけに使う。
+    data["held"] = None if held is None else "start" if starting else "held"
     if args.new_report:
         return new_report(root, data, with_debug=args.debug)
     if args.json:

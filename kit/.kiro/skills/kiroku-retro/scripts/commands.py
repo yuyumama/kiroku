@@ -257,7 +257,8 @@ def split(text):
     戻り値は、部分の一覧。部分は {"words": [(語, 確かな語か)], "writes": [書き込む先], "stdin": 標準入力に
     何かを渡すか（heredoc、here-string、`<`）, "before": 直前の区切り（最初は None、改行は "\\n"）,
     "nested": 置換（`$(…)` など）の中か, "header": for・case などの頭か, "opaque": 中を読めなかったか,
-    "heredoc": heredoc で中身を渡すか, "bodies": heredoc の中身（文字列の一覧。コマンドとしては読まない）}。
+    "heredoc": heredoc で中身を渡すか, "bodies": heredoc の中身（文字列の一覧。コマンドとしては読まない）,
+    "after": 部分を閉じた区切り（最後は None。版13から）}。
     リダイレクトとその先は、語に入れない。予約語（if、then、do、! など）は外す。
     閉じない引用や heredoc は、入力の終わりまでを読む（捨てない）。置換の中の部分は、最後に並べる。
     """
@@ -340,6 +341,7 @@ class _Lexer:
             part['header'] = True
         if part['words'] or part['writes'] or part['stdin'] or part['opaque']:
             del part['raw']
+            part['after'] = operator   # 部分を閉じた区切り。`&` なら裏に回した（background_test。#39）
             self.parts.append(part)
         return self._part(operator)
 
@@ -656,7 +658,12 @@ def invocation(command, through_pipes=False):
     parsed = parse(command) or (first_command(command) if through_pipes else None)
     if not parsed:
         return None
-    argv = parsed['argv']
+    count = _target_size(parsed['argv'])
+    return shlex.join(parsed['argv'][:count]) if count else None
+
+
+def _target_size(argv):
+    """起動先に使う、先頭の語の数。プログラム名、`python -m モジュール`、npm などはタスク名まで。決められなければ 0。"""
     name = os.path.basename(argv[0].replace('\\', '/'))
     count = 1
     if re.fullmatch(r'(?:python(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?', name):
@@ -664,13 +671,13 @@ def invocation(command, through_pipes=False):
         while index < len(argv) and argv[index] in ('-3', '-B', '-u', '-I', '-E', '-s', '-S'):
             index += 1
         if index >= len(argv) or argv[index] in ('-c', '-'):
-            return None
+            return 0
         count = index + (2 if argv[index] == '-m' else 1)
         if count > len(argv) or (argv[index].startswith('-') and argv[index] != '-m'):
-            return None
+            return 0
     elif name in ('make', 'npm', 'pnpm', 'yarn', 'npx', 'cargo', 'go'):
         count = min(len(argv), 3 if len(argv) > 1 and argv[1] == 'run' else 2)
-    return shlex.join(argv[:count])
+    return count
 
 
 def test_match(command, config):
@@ -695,6 +702,156 @@ def test_match(command, config):
 
 def test_entry(command, config):
     return test_match(command, config)[0]
+
+
+# 版13から（#39）。テストの実行かを見分けるための起動先（runs_test）と、裏に回した実行（background_test）。
+#
+# 記録の照合（test_match）は、起動先で一致しないと、コマンドの文面で照合する（matched: text）。`echo pytest`
+# のような言及を実行と取り違えないためだが、`poetry run pytest`、`timeout 600 pytest`、`pytest | tail`、
+# `cd a && pnpm exec vitest run` のような、よくある実行も文面だけの一致になり、結果を取り込めないと、
+# テストの実行に数えなかった。集約は、ここで決めた起動先が設定の match に当たる実行を、テストの実行に数える。
+# 記録の形は変えないので、更新の前の記録も、同じ決まりで読み直せる。読み方：
+#   - コマンドを、シェルと同じく部分に分け（split）、つないだコマンド（`&&`、`;`、改行）とパイプの各部分を見る。
+#     置換（`$(…)`）の中と、for・case などの頭は見ない。
+#   - 各部分の前置き（_unwrap の前置きと stdbuf）と、ほかのコマンドを動かすだけのランナーを外して、起動先を決める。
+#     外す前の起動先（記録の照合と同じもの）と、ランナーの名前と起動先をつないだもの（`uv run pytest`）でも照合する。
+#     ランナーのオプションの値（`--with pytest-cov`）は、照合に使わない。
+#   - 書式は、それぞれの資料で確かめた（2026-12）。
+#       uv run：「uv run [OPTIONS] [COMMAND]」「All options to uv must be provided before the command」
+#         （docs.astral.sh/uv/reference/cli/#uv-run）。uvx：「uvx is provided as a convenient alias for uv tool run」。
+#         `--from`、`--with`（`-w`）、`--python`（`-p`）、`--with-requirements`、`--with-editable` が値を取る（同 #uv-tool-run）。
+#         値を取るオプションの一覧は、資料の一覧から写した（逐語で確かめたのは一部）。
+#       poetry run：全体のオプションの `-C`（`--directory`）と `-P`（`--project`）が値を取る（python-poetry.org/docs/cli/）。
+#       pdm run：`--venv`、`--env`、`--env-file`、`--working-dir`、`-p`（`--project`）、`-k`（`--skip`）が値を取る
+#         （pdm-project.org/latest/reference/cli/）。
+#       pnpm exec：オプションは exec の前にも後にも置ける。`--filter`（`-F`）と `--resume-from` が値を取る。`-c`
+#         （`--shell-mode`）は中をシェルで動かすので、外さない（pnpm.io/cli/exec）。
+#       bunx：「bunx [flags] <package>[@version] [args]」。`-p`（`--package`）と `--cwd` が値を取る（bun.sh/docs/cli/bunx）。
+#       npx、npm exec：`--package`（`-p`）、`-c`（`--call`）、npm exec の `-w`（`--workspace`）が値を取る。`-c` の値は
+#         シェルで動かす文字列なので、照合に使わない（docs.npmjs.com/cli/v10/commands/npx、npm-exec）。
+#       stdbuf：「stdbuf OPTION... COMMAND」。`-i`、`-o`、`-e` が MODE を取る（man7.org の stdbuf(1)）。
+#     値を取ることを知らないオプション（`--exclude-newer 2026-01-01` など）は、値を起動先と読む。起動先が当たらず、
+#     数え漏れになるだけで、言及を実行と取り違えることはない。`command`、`noglob`、オプションの無い `xargs`
+#     （Claude Code の権限の資料は外す）は、書式を資料で確かめられなかったので外さない（bash の説明書の頁を読めなかった）。
+#   - 似た実装：rtk（github.com/rtk-ai/rtk）のイシュー 1205 は、`uv run` と `uvx` を外して中のコマンドを見る案で、
+#     `--`、`--with`、`uvx --from`、入れ子（`uv run uv run`）を考える場合に挙げる。ここでも入れ子は外す（MAX_DEPTH まで）。
+#     Claude Code の権限の規則（code.claude.com/docs/en/permissions）は、`npx` や `devbox run` などのランナーを外さない。
+#     外すと、許可が中のコマンドすべてに広がるため。ここは許可を出さず、実行を数えるだけなので外す。承認の区分
+#     （approvals）は、これまでどおりランナーを外さない。
+UV_VALUES = ('--with', '-w', '--with-editable', '--with-requirements', '--python', '-p', '--directory', '--project',
+             '--package', '--extra', '--no-extra', '--group', '--no-group', '--only-group', '--env-file', '--index',
+             '--index-url', '-i', '--default-index', '--extra-index-url', '--find-links', '-f', '--cache-dir',
+             '--config-file', '--color', '--exclude-newer', '--prerelease', '--resolution', '--upgrade-package', '-P',
+             '--reinstall-package', '--refresh-package', '--config-setting', '-C', '--python-platform', '--link-mode',
+             '--keyring-provider', '--index-strategy', '--allow-insecure-host', '--from', '--constraints', '-c',
+             '--overrides', '--build-constraints', '-b')
+# 名前：(動かすサブコマンド（無ければ空）, サブコマンドの前で値を取るオプション, 後で値を取るオプション,
+#        中をシェルで動かすので外さないオプション)
+RUNNERS = {
+    'uv': ((('run',), ('tool', 'run')), UV_VALUES, UV_VALUES, ()),
+    'uvx': ((), (), UV_VALUES, ()),
+    'poetry': ((('run',),), ('-C', '--directory', '-P', '--project'), ('-C', '--directory', '-P', '--project'), ()),
+    'pdm': ((('run',),), ('-p', '--project'),
+            ('--venv', '--env', '--env-file', '--working-dir', '-p', '--project', '-k', '--skip'), ()),
+    'pnpm': ((('exec',),), ('--filter', '-F', '--resume-from'), ('--filter', '-F', '--resume-from'),
+             ('-c', '--shell-mode')),
+    'bunx': ((), (), ('-p', '--package', '--cwd'), ()),
+    'npx': ((), (), ('--package', '-p', '-c', '--call'), ()),
+    'npm': ((('exec',),), (), ('--package', '-p', '-c', '--call', '-w', '--workspace'), ()),
+}
+STDBUF_VALUES = ('-i', '--input', '-o', '--output', '-e', '--error')
+
+
+def _runner(words):
+    """ほかのコマンドを動かすだけのランナー（と stdbuf）を1つ外した語の並びと、ランナーの名前。外せなければ None。"""
+    name = _program(words)
+    if name == 'stdbuf':
+        return words[_options(words, 1, STDBUF_VALUES):], None
+    if name not in RUNNERS:
+        return None
+    subcommands, before, after, shell = RUNNERS[name]
+    index, label = (_options(words, 1, before) if subcommands else 1), [name]
+    if subcommands:
+        for subcommand in subcommands:
+            here = words[index:index + len(subcommand)]
+            if [word for word, _ in here] == list(subcommand) and all(certain for _, certain in here):
+                index += len(subcommand)
+                label += list(subcommand)
+                break
+        else:
+            return None   # ほかのサブコマンド（uv add、npm install など）は、コマンドを動かさない
+    start = index
+    index = _options(words, index, after)
+    if any(word.split('=', 1)[0] in shell for word, _ in words[1:index]):
+        return None
+    if any(word == '--' for word, _ in words[start:index]):
+        # `--` の後ろはコマンド。`--` より後ろの `-` で始まる語は、コマンドのもの
+        index = start + [word for word, _ in words[start:]].index('--') + 1
+    return words[index:], ' '.join(label)
+
+
+def _part_targets(words):
+    """部分の語の並びから、照合に使う起動先の候補。"""
+    found, chain = [], []
+    for _ in range(MAX_DEPTH):
+        words = _unwrap(words)
+        if not words or not words[0][1]:
+            break
+        size = _target_size([word for word, _ in words])
+        if not size:
+            break
+        target = shlex.join(word for word, _ in words[:size])
+        found.append(target)
+        inner = _runner(words)
+        if inner is None:
+            if chain:
+                found.append(' '.join(chain + [target]))
+            break
+        words, label = inner
+        if label:
+            chain.append(label)
+    return found
+
+
+def _search(pattern, text):
+    try:
+        return re.search(pattern, text) is not None
+    except (re.error, TypeError):
+        return False
+
+
+def _runs(part, patterns):
+    return any(_search(pattern, target) for target in _part_targets(part['words']) for pattern in patterns)
+
+
+def runs_test(command, patterns):
+    """コマンドに、設定の match（patterns）に当たるテストの実行があるか。前置きとランナーを外した起動先で照合する。"""
+    if not isinstance(command, str):
+        return False
+    return any(_runs(part, patterns) for part in split(command) if not (part['nested'] or part['header']))
+
+
+def background_test(command, patterns):
+    """末尾の `&` で裏に回した部分（パイプでつないだ全体）に、テストの実行があるか。
+
+    後ろに wait があれば、シェルは終わりを待つので、裏とはみなさない。`( … ) &` のように括弧で囲んで裏に回したものは
+    見分けない（未対応）。
+    """
+    if not isinstance(command, str) or '&' not in command:
+        return False
+    pending, pipeline = False, []
+    for part in split(command):
+        if part['nested']:
+            continue
+        pipeline.append(part)
+        if part['after'] in ('|', '|&'):
+            continue
+        if part['after'] == '&' and any(_runs(member, patterns) for member in pipeline):
+            pending = True
+        elif _program(_unwrap(part['words'])) == 'wait':
+            pending = False
+        pipeline = []
+    return pending
 
 
 def own_script(command):

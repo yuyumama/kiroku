@@ -43,6 +43,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True  # 導入先に __pycache__ を作らない
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -704,14 +705,65 @@ def rework_candidates(events):
     return sorted(rows, key=lambda r: (-r["turns"], r.get("worktree") or "", r["path"]))
 
 
-def counted_run(event):
-    """回数に数えるテスト実行か。文面だけで一致して結果も取り込めなかったもの（実行か言及か分からない）と、
-    バックグラウンドで起動しただけのもの（終わったか分からない）は数えない。"""
+OVERLAP_KINDS = (("background", "裏で起動した実行"), ("missing", "実行後のフックが来なかった実行"),
+                 ("run", "同時に動いた実行"),
+                 ("unknown", "記録に見当たらない実行（期限で捨てた控え、まだ動いている実行など）"))
+
+
+def overlap_note(found):
+    """重なりで保留した実行の、相手の内訳（#39 の8）。相手の記録が無ければ空。"""
+    counted = collections.Counter(found or [])
+    shown = ["%s %d 件" % (label, counted[kind]) for kind, label in OVERLAP_KINDS if counted[kind]]
+    return "（重なった相手：%s）" % "、".join(shown) if shown else ""
+
+
+def counted_run_v12(event):
+    """版12までの、回数に数えるテスト実行か。文面だけで一致して結果も取り込めなかったもの（実行か言及か分からない）と、
+    バックグラウンドで起動しただけのもの（終わったか分からない）は数えない。版12までのレポートの検査（as_version）に使う。"""
     return event.get("type") == "test_run" and not (event.get("results") is None and (
         event.get("matched") == "text" or event.get("background")))
 
 
-def after_writes(events):
+def test_patterns(config):
+    """テストの記録設定の match の一覧（runs_test などに渡す）。"""
+    return tuple(t["match"] for t in config["tests"] if isinstance(t, dict) and isinstance(t.get("match"), str))
+
+
+@functools.lru_cache(maxsize=8192)
+def runs_test(command, patterns):
+    return commands.runs_test(mask(command or ""), patterns)
+
+
+@functools.lru_cache(maxsize=8192)
+def background_test(command, patterns):
+    return commands.background_test(mask(command or ""), patterns)
+
+
+def run_kind(event, patterns):
+    """テストの記録設定に当たった実行（test_run）の種類（版13から。#39 の2・7）。
+
+    taken：結果を取り込めた。background：裏で起動した（run_in_background か、末尾の `&`。終わったか分からない）。
+    run：テストの実行で、結果は不明。起動先（前置きとランナーを外したもの。commands.runs_test）が設定の match に
+    当たるもの。記録の照合が文面だけの一致（matched: text）でも、ここで実行と決め直す。
+    mention：文面だけで一致し、起動先は当たらない（テストの名前に触れただけのコマンドか、kiroku が読めない書き方の実行）。
+    記録の形は変えないので、更新の前の記録も同じ決まりで分ける。
+    """
+    if event.get("results") is not None:
+        return "taken"
+    command = event.get("command")
+    if event.get("background") or (event.get("matched") == "text" and background_test(command, patterns)):
+        return "background"
+    if event.get("matched") != "text" or runs_test(command, patterns):
+        return "run"
+    return "mention"
+
+
+def counted_run(event, patterns=()):
+    """回数に数えるテスト実行か（版13から）。結果を取り込めたものと、結果は不明でも起動先がテストに当たる実行。"""
+    return event.get("type") == "test_run" and run_kind(event, patterns) in ("taken", "run")
+
+
+def after_writes(events, counted=counted_run_v12):
     """書き込みのあったターンの数と、そのうち最後の書き込みの後に、同じターンでテストを実行したものの数。
 
     ターンは、同じセッションの発話の記録（prompt）から次の発話の記録まで。発話の記録が無い部分は、
@@ -725,7 +777,7 @@ def after_writes(events):
             turns[session] += 1
         elif kind == "write":
             state[(session, turns[session])] = False
-        elif counted_run(event) and (session, turns[session]) in state:
+        elif counted(event) and (session, turns[session]) in state:
             state[(session, turns[session])] = True
     return {"turns": len(state), "tested": sum(1 for tested in state.values() if tested)}
 
@@ -797,8 +849,85 @@ def group_unrecorded(calls, keyed):
     return grouped
 
 
-def recording_health(events, test_gaps, configured):
+def temp_roots(root):
+    """一時フォルダの場所（実パス）。tempfile.gettempdir() と、そこが探す場所（docs.python.org の tempfile。2026-12 に確認）。
+
+    gettempdir は、環境変数 TMPDIR・TEMP・TMP、Windows では %USERPROFILE%\\AppData\\Local\\Temp、%SYSTEMROOT%\\Temp、
+    C:\\TEMP、C:\\TMP、\\TEMP、\\TMP、ほかの OS では /tmp、/var/tmp、/usr/tmp の順に探す。
+    リポジトリがその中にある場所は除く（リポジトリの隣のフォルダは、一時のファイルとは限らない）。
+    """
+    found = [tempfile.gettempdir()] + [os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP")]
+    if os.name == "nt":
+        profile, system = os.environ.get("USERPROFILE"), os.environ.get("SYSTEMROOT")
+        found += [os.path.join(profile, "AppData", "Local", "Temp") if profile else None,
+                  os.path.join(system, "Temp") if system else None, r"C:\TEMP", r"C:\TMP", r"\TEMP", r"\TMP"]
+    else:
+        found += ["/tmp", "/var/tmp", "/usr/tmp"]
+    home = os.path.normcase(os.path.realpath(root))
+    places = []
+    for place in found:
+        if not place:
+            continue
+        place = os.path.normcase(os.path.realpath(place))
+        if place not in places and not (home == place or home.startswith(place.rstrip(os.sep) + os.sep)):
+            places.append(place)
+    return places
+
+
+def in_temp(root, path, places):
+    """リポジトリの外への書き込みのパス（ルートからの相対）が、一時フォルダの中か。"""
+    target = os.path.normcase(os.path.realpath(os.path.join(root, path)))
+    return any(target.startswith(place.rstrip(os.sep) + os.sep) for place in places)
+
+
+def recording_health(events, test_gaps, configured, patterns=(), root=None):
     """記録の健康診断。記録から、記録が欠けているところを数える（版11から）。
+
+    tests：テストの記録設定に当たる実行のうち、結果を取り込めたものと、結果不明のもの。
+      取り込めたものが0件で、結果不明が1件以上あれば blind（この期間のテストの記録は使えない）。
+      しきい値は置かない（0件かどうかだけで決める）。
+      版13から、結果不明を、テストの実行（runs）、裏で起動したもの（background）、文面だけで一致したもの（mentions）
+      に分け（run_kind）、テストの実行の多い理由（run_reasons）を数える（#39 の1・7）。
+    outside：リポジトリの外（ワークツリーなど）への書き込み。kiroku は中身を記録しない。
+      同じファイルへの書き込みは1つに数える。ワークツリーかどうかは、記録したときに決めた値を使う。
+      版13から、一時フォルダの中への書き込み（temp_files）は、欠けに数えない（#39 の6）。
+    kits：記録した kiroku の版（記録の行の kit。版13から。#39 の5）。版の印の無い行は、印を入れる前の版が書いたもの。
+    同じ記録からは、いつも同じ結果になる（骨組みの行の照合に使うため）。
+    """
+    found = recording_health_v12(events, test_gaps, configured)
+    kinds = [(run_kind(e, patterns), e) for e in events if e.get("type") == "test_run" and e.get("results") is None]
+    reasons = collections.Counter(str(e.get("note") or "unknown") for kind, e in kinds if kind == "run")
+    found["tests"].update(
+        runs=sum(1 for kind, _ in kinds if kind == "run"),
+        background=sum(1 for kind, _ in kinds if kind == "background"),
+        mentions=sum(1 for kind, _ in kinds if kind == "mention"),
+        run_reasons=[[reason, count] for reason, count in sorted(reasons.items(), key=lambda i: (-i[1], i[0]))])
+    places = temp_roots(root) if root else []
+    written, temp = {}, set()
+    for event in events:
+        if event.get("type") == "write_outside" and isinstance(event.get("path"), str):
+            if in_temp(root, event["path"], places):
+                temp.add(event["path"])
+                continue
+            written.setdefault(event["path"], {"sessions": set(), "worktree": None})
+            written[event["path"]]["sessions"].add(event.get("session_id"))
+            written[event["path"]]["worktree"] = written[event["path"]]["worktree"] or event.get("worktree")
+    trees = {row["worktree"] for row in written.values() if row["worktree"]}
+    found["outside"] = {"files": len(written),
+                        "sessions": len(set().union(*(row["sessions"] for row in written.values()))) if written else 0,
+                        "worktree_files": sum(1 for row in written.values() if row["worktree"]),
+                        "worktrees": len(trees), "temp_files": len(temp)}
+    first = collections.OrderedDict()
+    for event in sorted(events, key=lambda e: e["_time"]):
+        first.setdefault(event.get("kit") or None, event["ts"])
+    newest = list(first)[-1] if first else None
+    found["kits"] = {"versions": len(first), "unmarked": sum(1 for e in events if not e.get("kit")),
+                     "newest": newest, "since": first[newest] if first else None}
+    return found
+
+
+def recording_health_v12(events, test_gaps, configured):
+    """版11〜版12の記録の健康診断。版12までのレポートの検査（as_version）に使う。
 
     tests：テストの記録設定に当たる実行のうち、結果を取り込めたものと、結果不明のもの。
       取り込めたものが0件で、結果不明が1件以上あれば blind（この期間のテストの記録は使えない）。
@@ -987,6 +1116,8 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
     failures = [f for f in failures if inside(f)]
 
     periods = collections.OrderedDict()
+    patterns = test_patterns(load_config(root))
+    runs_v12 = collections.Counter()
     columns = ("sessions", "test_runs", RED, REGRESSION, MERGE, OTHER, "tool_failures", "cancelled",
                "timeouts", "denied", "writes", "prompts", "no_match")
     last_writes, turns = {}, collections.Counter()
@@ -999,8 +1130,10 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         row["_s"].add(event.get("session_id"))
         kind = event.get("type")
         if kind == "test_run":
-            if counted_run(event):
+            if counted_run(event, patterns):
                 row["test_runs"] += 1
+            if counted_run_v12(event):
+                runs_v12[period_key(event["_time"], by)] += 1   # 版12までのレポートの検査に使う（as_version）
         elif kind == "prompt":
             row["prompts"] += 1
             turns[event.get("session_id")] += 1
@@ -1077,11 +1210,22 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
                 "retro_excluded": retro_excluded}
     diagnostics = diagnose.diagnose(root, load_config(root), prompts.hook_triggers(root))
     if diagnostics["sensors"]["test_configs"]:
-        diagnostics["sensors"]["after_writes"] = after_writes(events)
+        # 版13から、前置きやランナーを外した起動先がテストに当たる実行も数える（#39 の2）。
+        diagnostics["sensors"]["after_writes"] = after_writes(events, lambda e: counted_run(e, patterns))
+        diagnostics["sensors"]["after_writes_v12"] = after_writes(events)   # 版12までのレポートの検査に使う
+    # 重なった実行の相手（overlap_with。始まった時刻）が、どんな実行だったか。記録の全体から引く（#39 の8）。
+    began = {}
+    for e in all_events:
+        if e.get("type") == "recording_gap" and e.get("reason") == "test_end_missing" and e.get("started_at"):
+            began.setdefault(e["started_at"], "missing")
+        elif e.get("type") == "test_run" and e.get("started_at"):
+            began[e["started_at"]] = "background" if run_kind(e, patterns) == "background" else "run"
     test_gaps = [{"session_id": e.get("session_id"), "ts": e["ts"],
                   "command": e.get("command"), "reason": e.get("note") or 'unknown',
                   "matched": e.get("matched") or 'invocation',
-                  "background": bool(e.get("background"))}
+                  "background": bool(e.get("background")), "kind": run_kind(e, patterns),
+                  "overlap": [began.get(moment, "unknown") for moment in e.get("overlap_with") or []
+                              if isinstance(moment, str)]}
                  for e in events if e.get("type") == "test_run" and e.get("results") is None]
     result = {
         "since": since.isoformat() if since else None,
@@ -1093,7 +1237,10 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         "tool_failures_v12": finish(grouped_tools_v12.values()),   # 版11〜版12のレポートの検査だけに使う（as_version）
         "tool_failures_v10": finish(grouped_tools_v10.values()),   # 版10までのレポートの検査だけに使う（as_version）
         "no_match_exits": sum(row["no_match"] for row in periods.values()),
-        "health": recording_health(events, test_gaps, len(load_config(root)["tests"])),
+        "health": recording_health(events, test_gaps, len(load_config(root)["tests"]), patterns, root),
+        # 版11〜版12の健康診断と、テストの実行の数。版12までのレポートの検査だけに使う（as_version）。
+        "health_v12": recording_health_v12(events, test_gaps, len(load_config(root)["tests"])),
+        "test_runs_v12": dict(runs_v12),
         "coverage": coverage,
         "recording_gaps": [{"session_id": e.get("session_id"), "ts": e.get("started_at") or e["ts"],
                             "reason": e.get("reason"), "tool": e.get("tool"),
@@ -1279,11 +1426,15 @@ def render_summary(data, cap):
         lines += ['', '## テスト結果の記録不足（%d 件）' % len(data['test_result_gaps']), '']
         rows, more = capped(data['test_result_gaps'], cap, 'summary')
         for row in rows:
-            lines.append('- %s session `%s`: %s%s。コマンド `%s`' % (
+            kind = row.get('kind') or ('background' if row['background'] else
+                                       'mention' if row['matched'] == 'text' else 'run')
+            lines.append('- %s session `%s`: %s%s%s。コマンド `%s`' % (
                 row['ts'], row['session_id'], row['reason'],
-                '（バックグラウンドで起動。終わる前に記録されたので、成否は未確認）' if row['background']
-                else '（文面で一致。テストの実行か、名前への言及かは未確認）' if row['matched'] == 'text' else '',
-                shorten(row['command'], 200)))
+                '（バックグラウンドで起動。終わる前に記録されたので、成否は未確認）' if kind == 'background'
+                else '（文面で一致。テストの実行か、名前への言及かは未確認）' if kind == 'mention'
+                else '（前置きやランナーを外した起動先がテストに当たるので、テストの実行に数える）'
+                if row['matched'] == 'text' else '',
+                overlap_note(row.get('overlap')), shorten(row['command'], 200)))
         lines += more
 
     if data["recording_gaps"]:
@@ -1789,6 +1940,9 @@ def as_version(data, version):
     スクリプトを中身の識別値で分ける。#41）。版11〜版12は、そのころの見出しでまとめたもの（tool_failures_v12、
     unrecorded_calls_v12）で比べる。D2 の候補（ツリー図をパスにして確かめる。#41）も、版12までは
     そのころの候補（broken_v12）で比べる。
+    同じ版13で、テストの実行の数え方（前置きやランナーを外した起動先で決め直す）と、記録の健康診断（結果不明の
+    内訳、一時フォルダへの書き込み、記録した kiroku の版）を変えた（#39）。テストの実行の数は検証値に、健康診断と
+    D5 の行は骨組みに入るので、版12までは、そのころの数え方（test_runs_v12、health_v12、after_writes_v12）で比べる。
     """
     if version >= 13:
         return data
@@ -1796,9 +1950,18 @@ def as_version(data, version):
                 unrecorded_calls=data.get("unrecorded_calls_v12", data["unrecorded_calls"]))
     if data.get("approvals_v12") is not None:
         data["approvals"] = data["approvals_v12"]
+    if data.get("health_v12") is not None:
+        data["health"] = data["health_v12"]
+    if data.get("test_runs_v12") is not None:
+        data["periods"] = collections.OrderedDict(
+            (name, dict(row, test_runs=data["test_runs_v12"].get(name, 0))) for name, row in data["periods"].items())
     found = data.get("diagnostics")
     if found and found.get("broken_v12") is not None:
-        data["diagnostics"] = dict(found, broken=found["broken_v12"])
+        found = dict(found, broken=found["broken_v12"])
+    if found and "after_writes_v12" in (found.get("sensors") or {}):
+        found = dict(found, sensors=dict(found["sensors"], after_writes=found["sensors"]["after_writes_v12"]))
+    if found:
+        data["diagnostics"] = found
     data["report_facts"] = reportcheck.facts(data)
     data["burden"] = diagnose.burden(data)   # 対象の型から作るので、作り直す
     if version >= 12:

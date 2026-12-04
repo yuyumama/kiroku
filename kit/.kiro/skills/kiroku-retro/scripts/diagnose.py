@@ -813,10 +813,18 @@ HEALTH_INTRO = ("次は、スクリプトが記録から数えた、記録の欠
 
 
 def health_problems(health):
-    """記録の健康診断で見つかった欠け（ふだんの言葉の短い句）。無ければ空。"""
+    """記録の健康診断で見つかった欠け（ふだんの言葉の短い句）。無ければ空。
+
+    版13から、結果を取り込めなかったテストの実行（裏で起動したものを含む）が1件でもあれば、取り込めた数を書く
+    （#39 の1）。しきい値は置かない。1件でも取り込めると欠けが無いように読めた（版12までの値には、この内訳が無い）。
+    """
+    tests = health["tests"]
     found = []
-    if health["tests"]["blind"]:
+    if tests["blind"]:
         found.append("テストの結果を1件も取り込めていない")
+    elif tests.get("runs") or tests.get("background"):
+        found.append("テストの結果を取り込めたのは、テストの実行 %d 件のうち %d 件" % (
+            tests["taken"] + tests["runs"] + tests["background"], tests["taken"]))
     if health["outside"]["files"]:
         found.append("リポジトリの外のファイルへの書き込み（%d ファイル）を記録していない" % health["outside"]["files"])
     return found
@@ -833,9 +841,7 @@ def health_lines(health):
     """記録の健康診断の行。骨組みと集約の表示で同じ文面を使う。同じ記録からは、いつも同じ文面になる。"""
     tests, outside = health["tests"], health["outside"]
     total = tests["taken"] + tests["unknown"]
-    reasons = "、".join("`%s` %d 件" % (reason, count) for reason, count in tests["reasons"][:2])
-    if len(tests["reasons"]) > 2:
-        reasons += "、ほか %d 件" % sum(count for _, count in tests["reasons"][2:])
+    reasons = _reasons(tests["reasons"])
     # ワークツリーで動いたテストを取り込めたときだけ添える（無いときの文面は、版11のときと同じ）。
     in_trees = "（うち、ワークツリーで動いたもの %d 件）" % tests["taken_in_worktrees"] \
         if tests.get("taken_in_worktrees") else ""
@@ -845,10 +851,31 @@ def health_lines(health):
         out = ["- テストの結果：テストの記録設定に当たる実行は、この期間にありません。"]
     elif not tests["unknown"]:
         out = ["- テストの結果：テストの記録設定に当たる実行 %d 件。すべて結果を取り込めました%s。" % (total, in_trees)]
-    else:
+    elif "runs" not in tests:   # 版12までの値（as_version）。そのころの文面で書く
         out = ["- テストの結果：テストの記録設定に当たる実行 %d 件のうち、結果を取り込めたもの %d 件%s、結果不明 %d 件"
                "（多い理由：%s）。結果不明には、テストの名前に触れただけのコマンドも入ります。" % (
                    total, tests["taken"], in_trees, tests["unknown"], reasons)]
+    else:
+        # 版13から、結果不明を、テストの実行、裏で起動したもの、文面だけで一致したものに分ける（#39 の7）。
+        kinds = []
+        if tests["runs"]:
+            kinds.append("テストの実行 %d 件（多い理由：%s）" % (tests["runs"], _reasons(tests["run_reasons"])))
+        if tests["background"]:
+            kinds.append("裏で起動したテスト %d 件（終わる前に記録したので、結果を読んでいない）" % tests["background"])
+        if tests["mentions"]:
+            kinds.append("文面だけで一致したコマンド %d 件（テストの名前に触れただけのものを含む）" % tests["mentions"])
+        out = ["- テストの結果：テストの記録設定に当たる実行 %d 件のうち、結果を取り込めたもの %d 件%s、結果不明 %d 件。"
+               "結果不明の内訳は、%s。" % (total, tests["taken"], in_trees, tests["unknown"], "、".join(kinds))]
+        stale = dict(tests["run_reasons"]).get("report_stale")
+        if stale:
+            out.append("  - 結果不明のテストの実行のうち %d 件は `report_stale`（実行の前後で、テストの結果のファイルが"
+                       "変わらなかった）です。テストが結果のファイル（JUnit）を書いていないか、書く場所が設定の `report` と"
+                       "違う可能性があります（未確認）。確かめ方：そのコマンドを Kiro から1回動かし、"
+                       "`aggregate.py --section summary` の「テスト結果の記録不足」に、その実行が出ないかを見ます"
+                       "（`doctor.py --command` が見るのは、kiroku の設定とフックの定義だけです）。" % stale)
+        if tests["background"]:
+            out.append("  - 裏で起動したテスト（`run_in_background` や、末尾の `&`）は、終わる前に記録されるので、"
+                       "結果を読みません。結果を記録したいときは、テストを裏に回さずに動かします。")
     if tests["blind"]:
         out.append("  - この期間は、テストの結果を1件も取り込めていません。テストの失敗の型と、書き込みの後のテストの数"
                    "（`D5`）は、この期間の根拠になりません。テストを、Kiro を起動したフォルダの外（ワークツリーなど）で"
@@ -861,11 +888,40 @@ def health_lines(health):
                    % (outside["files"], outside["sessions"], trees))
     else:
         out.append("- リポジトリの外のファイルへの書き込み：なし。")
+    if outside.get("temp_files"):   # 版13から（#39 の6）。無いときは出さない
+        out.append("- 一時フォルダへの書き込み：%d ファイル。作業用のファイルとみなし、記録の欠けに数えていません。"
+                   % outside["temp_files"])
     trees = health.get("worktrees") or {}
     if trees.get("files"):   # 記録したワークツリーの書き込みがあるときだけ（無いときの文面は、版11のときと同じ）
         out.append("- ワークツリーの中の書き込み：%d ファイル（ワークツリー %d 個）。主のフォルダの書き込みと同じく"
                    "記録しています。" % (trees["files"], trees["worktrees"]))
+    kits = health.get("kits") or {}
+    if kits.get("versions", 0) > 1:   # 版13から（#39 の5）。1つの版だけなら出さない
+        newest = "`%s`" % kits["newest"] if kits["newest"] else "（版の印の無い版）"
+        out.append("- 記録した kiroku の版：この期間の記録を書いた kiroku の版は %d 個です%s。いちばん新しい版 %s の"
+                   "最初の記録は %s です。更新の後の記録だけで確かめるときは、`aggregate.py --since %s` で期間を区切ります。"
+                   % (kits["versions"], "（版の印の無い、印を入れる前の版の記録 %d 件を含む）" % kits["unmarked"]
+                      if kits["unmarked"] else "", newest, kits["since"], kits["since"]))
     return out
+
+
+def _reasons(rows):
+    """多い理由の上位2つと、ほかの件数。"""
+    shown = "、".join("`%s` %d 件" % (reason, count) for reason, count in rows[:2])
+    if len(rows) > 2:
+        shown += "、ほか %d 件" % sum(count for _, count in rows[2:])
+    return shown
+
+
+def uncounted(health):
+    """テストの実行に数えなかったもの（裏で起動したテストと、文面だけで一致したコマンド）の句。無ければ空。"""
+    tests = health["tests"]
+    shown = []
+    if tests.get("background"):
+        shown.append("裏で起動したテスト %d 件" % tests["background"])
+    if tests.get("mentions"):
+        shown.append("文面だけで一致したコマンド %d 件（実行か、名前への言及かは未確認）" % tests["mentions"])
+    return "、".join(shown)
 
 
 ONE_OFF_KINDS = ("tool:", "timeout:")   # D6 で、1回だけのものを1行にまとめる種類（版11から）
@@ -921,6 +977,9 @@ def lines(found, rows, cap=None, health=None, fold=False):
     else:
         written = ("記録から：書き込みのあったターン %d 件のうち、最後の書き込みの後に同じターンでテスト実行の記録が"
                    "あるもの %d 件（テストで確かめる必要の無い書き込みも含む）。" % (after["turns"], after["tested"]))
+    if after is not None and health and not health["tests"]["blind"] and uncounted(health):
+        # 版13から、テストの実行に数えなかったものの数を添える（#39 の2）。版12までの値には、この内訳が無い
+        written += "テストの実行に数えていないもの（この期間）：%s。" % uncounted(health)
     if after is not None and health and health["outside"]["files"]:
         written += "リポジトリの外のファイルへの書き込み（%d ファイル）は、数えていない。" % health["outside"]["files"]
     out += ["- `D5`：事後の検査。テストの記録設定 %d 件。hook（kiroku 自身のものを除く）：%s。pre-commit：%s。"

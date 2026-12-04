@@ -11,7 +11,6 @@ kiroku の開発者に渡すためのもの。環境と、振り返りの中で�
 """
 import argparse
 import collections
-import hashlib
 import os
 import platform
 import re
@@ -24,6 +23,7 @@ import excerpt  # noqa: E402
 import notes  # noqa: E402
 import prompts  # noqa: E402
 import reads  # noqa: E402
+import record  # noqa: E402
 from record import mask, not_run_kind  # noqa: E402
 
 HEADING = "## kiroku の不具合の候補（デバッグ）"
@@ -54,19 +54,11 @@ def _clip(text):
 
 
 def fingerprint(directory=None):
-    """kiroku のスクリプト（scripts/*.py）の指紋。SHA-256 の先頭12桁。
+    """kiroku のスクリプト（scripts/*.py）の指紋。SHA-256 の先頭12桁（record.fingerprint）。
 
-    kiroku には版の番号が無い。インストーラーはスクリプトを書き換えずに写すので（Python の起動名を
-    置き換えるのは .json と .md だけ）、この指紋で導入した kiroku の版が分かる。改行の違い
-    （Windows の CRLF）は、そろえてから計算する。
+    版13から、記録の各行にも同じ指紋を残すので、計算は record に置く（debug は record を読むので、逆向きには読めない）。
     """
-    directory = directory or os.path.dirname(os.path.abspath(__file__))
-    digest = hashlib.sha256()
-    for name in sorted(n for n in os.listdir(directory) if n.endswith(".py")):
-        with open(os.path.join(directory, name), "rb") as handle:
-            content = handle.read().replace(b"\r\n", b"\n")
-        digest.update(name.encode("utf-8") + b"\0" + content + b"\0")
-    return digest.hexdigest()[:12]
+    return record.fingerprint(directory)
 
 
 def _command(payload):

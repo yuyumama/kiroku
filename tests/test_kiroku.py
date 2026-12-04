@@ -324,7 +324,8 @@ class PromptTest(Sandbox):
         self.assertEqual((done.returncode, done.stdout), (0, ""))
         event = self.events()[0]
         self.assertEqual(event["type"], "prompt")
-        self.assertEqual(set(event), {"type", "ts", "session_id", "v"})
+        # kit は、記録を書いた kiroku のスクリプトの指紋（版13から。#39 の5）。発話の中身ではない
+        self.assertEqual(set(event), {"type", "ts", "session_id", "v", "kit"})
         self.assertNotIn("abcdef123456", json.dumps(event))
 
     def test_retro_command_and_empty_prompt_are_not_recorded(self):

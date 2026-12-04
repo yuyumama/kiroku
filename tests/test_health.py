@@ -172,7 +172,8 @@ class OutsideWriteTest(Sandbox):
         written = [e for e in self.events() if e["type"] == "write"]
         self.assertEqual({(e["worktree"], e["path"]) for e in written}, {("../" + os.path.basename(place), "src/app.py")})
         data = aggregate.aggregate(self.root)
-        self.assertEqual(data["health"]["outside"], {"files": 1, "sessions": 1, "worktree_files": 0, "worktrees": 0})
+        self.assertEqual(data["health"]["outside"], {"files": 1, "sessions": 1, "worktree_files": 0, "worktrees": 0,
+                                                     "temp_files": 0})
         self.assertEqual(data["health"]["worktrees"], {"files": 1, "worktrees": 1})
         text = aggregate.render(data)
         self.assertIn("リポジトリの外のファイルへの書き込み：1 ファイル（1 セッション）。kiroku は", text)
@@ -226,7 +227,9 @@ class HealthReportTest(SkeletonBase):
         self.assertIn("- 記録の健康診断：テストの結果を1件も取り込めていない（下の「記録の健康診断」）", header)
         order = [text.index(h) for h in ("## ハーネスの診断", "## 記録の健康診断", "## 記録の不足、確認事項")]
         self.assertEqual(order, sorted(order))
-        self.assertIn("結果を取り込めたもの 0 件、結果不明 2 件（多い理由：`report_not_found` 2 件）", text)
+        # 版13から、結果不明の内訳を書く（#39 の7）。`uv run pytest …` は、ランナーを外した起動先でテストの実行
+        self.assertIn("結果を取り込めたもの 0 件、結果不明 2 件。結果不明の内訳は、テストの実行 2 件（多い理由："
+                      "`report_not_found` 2 件）。", text)
         self.assertIn("この期間は、テストの結果を1件も取り込めていません。", text)
         # 0件と書くと、確かめていないことの根拠に読まれる。数を出さず、数えていないと書く。
         self.assertIn("この期間はテストの結果を取り込めていないので、書き込みの後のテストは数えていない", text)
@@ -262,8 +265,20 @@ class HealthReportTest(SkeletonBase):
         explained = text[:last.start()] + self.GAP_BUG + text[last.end():]
         done = self.check(path, self.fill(explained))
         self.assertEqual(done.returncode, 0, done.stdout)
-        # 版12までのレポートは、作ったときの規則のまま（「なし」だけで通る）
-        done = self.check(path, test_skeleton.earlier(self.fill(text), 12))
+        # 版12までのレポートは、作ったときの規則のまま（「なし」だけで通る）。版13で、テストの実行の数え方と健康診断の
+        # 文面を変えたので（#39）、目印を書き換えた文章ではなく、版12のスクリプトで作ったレポートで確かめる。
+        work = Path(tempfile.mkdtemp(prefix="kiroku-old-"))
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        scripts = test_skeleton.old_scripts(work, TWELFTH_FORMAT_VERSION)
+        if scripts is None:
+            self.skipTest("以前の版（%s）が git の履歴にありません" % TWELFTH_FORMAT_VERSION)
+        old = self.cli("--since", "7d", "--new-report", "--debug", script=str(scripts / "aggregate.py"))
+        self.assertEqual(old.returncode, 0, old.stdout + old.stderr)
+        path = sorted((self.data / "reports").glob("*.md"), key=lambda p: p.stem)[-1]
+        text = path.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("<!-- kiroku-report:12 -->"))
+        self.assertIn("- 記録の健康診断の欠け：テストの結果を1件も取り込めていない。", text)
+        done = self.check(path, self.fill(text))
         self.assertEqual(done.returncode, 0, done.stdout)
 
     GAP_BUG = ("### B1. テストの結果を取り込めていない\n\n"

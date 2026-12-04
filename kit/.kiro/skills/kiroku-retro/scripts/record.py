@@ -213,6 +213,37 @@ def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def start_time(at):
+    """実行前記録の時刻（time.time() の値）を、記録の時刻と同じ書き方にする。読めなければ None。"""
+    if isinstance(at, bool) or not isinstance(at, (int, float)):
+        return None
+    return datetime.datetime.fromtimestamp(at, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def fingerprint(directory=None):
+    """kiroku のスクリプト（scripts/*.py）の指紋。SHA-256 の先頭12桁。
+
+    kiroku には版の番号が無い。インストーラーはスクリプトを書き換えずに写すので（Python の起動名を
+    置き換えるのは .json と .md だけ）、この指紋で導入した kiroku の版が分かる。改行の違い
+    （Windows の CRLF）は、そろえてから計算する。版13から、記録の各行にも残す（kit。#39 の5）。
+    """
+    directory = directory or os.path.dirname(os.path.abspath(__file__))
+    digest = hashlib.sha256()
+    for name in sorted(n for n in os.listdir(directory) if n.endswith(".py")):
+        with open(os.path.join(directory, name), "rb") as handle:
+            content = handle.read().replace(b"\r\n", b"\n")
+        digest.update(name.encode("utf-8") + b"\0" + content + b"\0")
+    return digest.hexdigest()[:12]
+
+
+def kit():
+    """記録の行に残す指紋。読めなければ None（記録は止めない）。"""
+    try:
+        return fingerprint()
+    except OSError:
+        return None
+
+
 def rel_path(root, path, cwd):
     if not os.path.isabs(path):
         path = os.path.join(cwd, path)
@@ -462,11 +493,11 @@ def close_starts(retro_dir, session_id):
         count = start.get("count")
         if isinstance(count, int) and not isinstance(count, bool) and count > 1:
             event["count"] = count   # 同じ実行前記録が重なっていた回数
-        at = start.get("at")
-        if isinstance(at, (int, float)) and not isinstance(at, bool):
+        started = start_time(start.get("at"))
+        if started:
             # 閉じた時刻ではなく、実行が始まった時刻。集約はこれで期間と振り返りの前後を決める。
-            event["started_at"] = datetime.datetime.fromtimestamp(
-                at, datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+            # 重なった実行の相手（overlap_with）を見分けるのにも使う（#39 の8）。
+            event["started_at"] = started
         events.append(event)
     save_state(retro_dir, state)
     return events
@@ -480,7 +511,8 @@ def begin_test(payload, root, cwd, retro_dir, config, session_id=None):
     starts = live_starts(state, config)
     key = start_key(payload, cwd)
     before = report_stamp(root, entry)
-    overlap = False
+    moment = time.time()
+    overlap, partners = False, []
     for other, active in list(starts.items()):
         if not may_share_report(active.get("report"), entry.get("report")):
             continue
@@ -494,12 +526,19 @@ def begin_test(payload, root, cwd, retro_dir, config, session_id=None):
                 continue
         else:
             active["overlap"] = True
+            if other != key:
+                active.setdefault("partners", []).append(start_time(moment))
         overlap = True
+        if other != key and start_time(active.get("at")):
+            # 重なった相手が始まった時刻。集約は、相手が裏で起動した実行か、実行後のフックが来なかった実行か、
+            # 同時に動いた実行かを、この時刻で見分ける（#39 の8）。
+            partners.append(start_time(active["at"]))
     prior = starts.get(key, {})
     if prior.get("background"):
         prior = {}
     starts[key] = {"before": before, "report": entry.get("report"),
-                   "count": prior.get("count", 0) + 1, "overlap": overlap, "at": time.time(),
+                   "count": prior.get("count", 0) + 1, "overlap": overlap, "at": moment,
+                   "partners": prior.get("partners", []) + partners,
                    "session": session_id, "tool": payload.get("tool_name"),
                    # ワークツリーごとのレポートの状態。終わりに、どのワークツリーのレポートが書き換わったかで、
                    # テストが動いた場所を決める（コマンドの書き方や cd の持ち越しに頼らない。worktree-design.md）。
@@ -548,15 +587,18 @@ def tree_report(root, retro_dir, entry, start):
     return name, tree, results, test_files, None
 
 
-def finish_test(payload, cwd, retro_dir):
+def finish_test(payload, cwd, retro_dir, background=None):
+    """実行前記録を、終わりの記録と対応させる。background は、裏に回した実行か（None なら run_in_background で決める）。"""
     state = load_state(retro_dir)
     key = start_key(payload, cwd)
     start = state.get("test_starts", {}).get(key)
     if start is not None and start.get("background"):
         return None   # 起動だけが記録された実行。終わりの記録とは対応しない
+    if background is None:
+        background = (payload.get("tool_input") or {}).get("run_in_background") is True
     if start is not None:
         start = dict(start)
-        if (payload.get("tool_input") or {}).get("run_in_background") is True:
+        if background:
             # 起動の直後に呼ばれた。処理は続いていて、同じレポートをこれから書く可能性がある。
             # 記録を消さず、「書き手が残っている」ことを期限まで覚えておく。
             state["test_starts"][key] = dict(start, background=True, count=1)
@@ -631,11 +673,17 @@ def shell_events(payload, root, cwd, retro_dir, config):
     command = tool_input.get("command")
     if not isinstance(command, str) or commands.own_script(command):
         return []  # kiroku 自身のスクリプト（振り返り中の集約など）は記録しない
-    start = finish_test(payload, cwd, retro_dir)
+    entry, how = commands.test_match(command, config)
+    # 版13から、末尾の `&` で裏に回したテスト（`nohup pytest > log 2>&1 &` など）も、run_in_background と同じく
+    # 終わる前の記録として扱う（#39 の4）。シェルが返った時点では、テストはまだ動いている。
+    background = tool_input.get("run_in_background") is True or (
+        entry is not None and commands.background_test(command, [entry.get("match")]))
     response = payload.get("tool_response")
     response = response if isinstance(response, str) else json.dumps(response, ensure_ascii=False)
     found = EXIT_CODE_RE.search(response)
     exit_code = int(found.group(1)) if found else None
+    # 起動したと分からない呼び出し（終了コード -1 や、応答を読めないもの）は、裏の処理が残る印にしない（版13から）。
+    start = finish_test(payload, cwd, retro_dir, background and exit_code not in (None, -1))
     output = response[:found.start()] if found else response
     if output.startswith("Output:\n"):
         output = output[len("Output:\n"):]
@@ -645,9 +693,7 @@ def shell_events(payload, root, cwd, retro_dir, config):
         return [{"type": "recording_gap", "tool": payload.get("tool_name"),
                  "reason": "unknown_shell_response", "command": mask(command)}]
 
-    entry, how = commands.test_match(command, config)
     if entry is not None and exit_code != -1:
-        background = tool_input.get("run_in_background") is True
         place, location = None, root
         if background:
             # バックグラウンドの実行では、処理が終わる前にこのフックが呼ばれる。終了コードは
@@ -675,6 +721,10 @@ def shell_events(payload, root, cwd, retro_dir, config):
             event["matched"] = "text"  # 起動先ではなく文面で一致。実行か言及かは、ここでは決めない
         if background:
             event["background"] = True
+        if start is not None and start_time(start.get("at")):
+            event["started_at"] = start_time(start["at"])   # 重なった実行の相手を見分けるのに使う（#39 の8）
+        if note == "ambiguous_test_run" and start is not None and start.get("partners"):
+            event["overlap_with"] = sorted(set(p for p in start["partners"] if isinstance(p, str)))
         if truncated:
             event["dirty_truncated"] = True
         vcs = vcs_in_progress(location)   # merge や rebase の最中かは、ワークツリーごと
@@ -869,9 +919,11 @@ def main():
             events = write_event(root, cwd, tool_input.get("path"), "PostToolUse:%s" % tool, config)
 
         if events:
-            stamp = now()
+            stamp, written_by = now(), kit()
             for event in events:
                 event.update({"v": SCHEMA_VERSION, "ts": stamp, "session_id": session_id})
+                if written_by:
+                    event["kit"] = written_by   # 書いたスクリプトの指紋（版13から。#39 の5）
             append_events(retro_dir, events)
     return retro_dir
 

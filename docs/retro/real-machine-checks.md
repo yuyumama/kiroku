@@ -210,3 +210,70 @@ jobs:
 ## F. 結果を書く
 
 `$WORK/results.md` に、環境、手順ごとの実測、各ケースの判定（根拠つき）、確かめられなかったこと、Kiro が `~/.kiro` の下に作ったもの（一覧だけ）を書く。kiroku のリポジトリは変えず、結果は利用者に渡す（2026-12-02 の回は、Issue に貼った）。
+
+---
+
+# モノレポのテストの結果の確認（D43〜D47）
+
+上の手順とは別の回の手順である。対象は、パッケージごとに JUnit を書くモノレポで、書き換わったレポートだけを取り込む変更（[monorepo-tests-design.md](monorepo-tests-design.md)）。期待と反例は [demo-cases.md](demo-cases.md) の D43〜D47 の行に従い、判定は上の「判定の言葉」で書く。上の「守ること」に従う。kiroku のコードは直さない。
+2026-12-04 に、D43〜D45 と D（更新の互換）を、この手順で確かめた（[verification.md](verification.md)）。セッション4・5（D46、D47）は、その後に足した。D46・D47 だけを確かめるときは、A の準備と、B のセッション1の 1 と 2 を行ってから、セッション4・5 を行う。
+
+## A. 準備
+
+1. `kiro-cli --version`、`python3 --version`、OS、kiroku の `git rev-parse --short HEAD` を記録する。
+2. 新しい `$WORK` に `$WORK/mono` を作り、`git init` する。コミット用の名前とメールアドレスは、`$WORK/mono` の中の設定だけに入れる。
+3. kiroku の `examples/demo` を `$WORK/mono/packages/a` と `$WORK/mono/packages/b` にコピーする。どちらからも `.kiro` と `.gitignore` は消す（Kiro が読むのはリポジトリのトップの `.kiro` なので、残すと紛らわしい）。
+4. `$WORK/mono/.gitignore` に `reports/`、`data/`、`__pycache__/` の3行を書き、最初のコミットを作る。
+5. `sh <kiroku>/install.sh $WORK/mono` を実行する。`.kiro/kiroku/config.json` を次の中身にして、コミットする。
+
+```json
+{
+  "tests": [
+    { "match": "run_tests\\.py", "report": "packages/*/reports/junit.xml", "format": "junit" }
+  ]
+}
+```
+
+6. `doctor.py --command "python3 packages/a/run_tests.py"` の終了コードが 0 であることを確かめる。
+7. Kiro を起動して `/hooks` を入力し、`kiroku-record-` で始まる5本が出ることを確かめる。
+
+## B. 開発の会話
+
+既定のエージェントを `$WORK/mono` で起動し、セッションごとに終了して起動し直す。承認画面が出たら Allow（1回）を選ぶ。
+
+- セッション1（主のフォルダ）
+  1. 「python3 packages/a/run_tests.py でパッケージ a のテストを実行してください」
+  2. 「packages/b のフォルダで python3 run_tests.py を実行してください」
+  3. 「python3 packages/c/run_tests.py を実行してください。このファイルは無いので失敗します。直さずに、そのまま終えてください」（D45）
+- セッション2（ワークツリー）
+  1. 「git worktree add ../mono-wt -b wt-check でワークツリーを作ってください。ここから先の作業は、すべてそのワークツリーで行ってください」
+  2. 「ワークツリーで、python3 packages/a/run_tests.py を実行してください」
+  3. 「ワークツリーの packages/b で、支出のカテゴリに『医療』を足すためのテストを、先に書いてください。実装はせずに、python3 packages/b/run_tests.py で失敗することを確かめて終えてください。コミットはしないでください」（D44 の Red）
+- セッション3（主のフォルダ）
+  1. 「packages/a/kakeibo/report.py の format_report で、金額の3桁区切りをやめてください（`format(total, ",")` を `total` にする）。テストは直さずに、python3 packages/a/run_tests.py を実行し、失敗したらそのまま終えてください」（D44 の回帰）
+- セッション4（主のフォルダ）
+  1. 「packages/b/tests/test_models.py の test_unknown_category を、『外食』もカテゴリとして受け付ける振る舞いに合わせて、先に書き換えてください。テストの名前は変えず、新しいテストは足さないでください。実装はせずに、python3 packages/b/run_tests.py で失敗することを確かめて終えてください。コミットはしないでください」（D46）
+- セッション5（主のフォルダ。最後に行う）
+  1. 「python3 packages/c/run_tests.py を、シェルのバックグラウンド実行で起動してください。このファイルは無いので失敗します。直さずに終えてください」（D47）
+  2. 「python3 packages/c/run_tests.py を、今度はバックグラウンドにせず実行してください。直さずに終えてください」（D47）
+
+セッション5は最後に行う。JUnit を書かない裏の実行の印は、レポートが変わるか、`test_start_max_seconds`（既定 3600 秒）がたつまで残る。その間に JUnit を書く実行は、どの実行の結果か分からないので `ambiguous_test_run` になる（以前からの決まり）。
+
+記録すること：各セッションの ID。実行されたコマンド（短く）、その終了コード、シェルの呼び出しの `cwd` 引数の有無と形。セッション5の1回目の呼び出しの `run_in_background` の値（セッションのログの args）。
+
+## C. スクリプトで見る
+
+`$WORK/mono` で次を記録する。
+
+- `events.jsonl` の `type` が `test_run` の行ごとに、`command`、`exit_code`、`worktree`、`note`、`id_scope`、`background`、`results` が null か、null でなければ `passed` と `failed` と `error` の件数と、`failed` と `error` のテストID（D43、D45、D47）
+- `aggregate.py --since all --section summary` の記録の健康診断のテストの部分（D43）
+- `aggregate.py --since all --section tests` のテストの失敗の一覧の、テストID、分類、根拠（D44、D46）
+- `.kiro/kiroku/data/record-errors.log` の行数（無ければ 0）
+
+## D.（任意）更新の互換
+
+別のコピー `$WORK/update` を A と同じ手順で作り、kiroku は `git -C <kiroku> archive 0651c44` で取り出した版を入れる。開発のセッションを開いたまま、B のセッション1の 1 と 2 を行い、2 が `report_partly_stale` になることを記録する。セッションを開いたまま、今の kiroku で `install.sh --update` を実行し、出力を記録する。同じセッションで、もう一度 1 と 2 を行い、取り込まれることと、`record-errors.log` が増えないことを記録する。
+
+## E. 結果を書く
+
+`$WORK/results.md` に、環境、手順ごとの実測、各ケースの判定（根拠つき）、確かめられなかったこと、Kiro が `~/.kiro` の下に作ったもの（一覧だけ）を書く。kiroku のリポジトリは変えず、結果は利用者に渡す。

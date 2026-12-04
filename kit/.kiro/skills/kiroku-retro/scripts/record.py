@@ -280,11 +280,20 @@ def worktree_state(root, config):
     return (head.strip() if head else None), blob_hashes(root, paths[:limit]), truncated
 
 
-def parse_junit(root, cwd, files):
-    """JUnit XML から、テストID単位の成否を取り出す。"""
+def parse_junit(root, cwd, files, scoped=False):
+    """JUnit XML から、テストID単位の成否を取り出す。
+
+    scoped が真なら、テストID の頭に、そのレポートのフォルダ（root からのパス）と `::` を付ける。
+    モノレポでパッケージごとにレポートを書くと、別のパッケージに同じ名前のテストがありうる（pytest の
+    classname は、パッケージの設定ファイルのフォルダからのモジュール名。judgment-review.md）。
+    別のテストを、同じテストの履歴として扱わないため。
+    """
     results = {"passed": [], "failed": [], "error": [], "skipped": []}
     test_files = {}
     for path in files:
+        scope = ""
+        if scoped:
+            scope = (os.path.dirname(os.path.relpath(path, root)).replace(os.sep, "/") or ".") + "::"
         tree = ET.parse(path)
         for suite in tree.iter():
             if suite.tag not in ("testsuite", "testsuites"):
@@ -292,7 +301,7 @@ def parse_junit(root, cwd, files):
             for case in suite.findall("testcase"):
                 classname = case.get("classname") or ""
                 name = case.get("name") or ""
-                test_id = "%s::%s" % (classname, name) if classname else name
+                test_id = scope + ("%s::%s" % (classname, name) if classname else name)
                 tags = {child.tag for child in case}
                 if "failure" in tags:
                     status = "failed"
@@ -359,6 +368,26 @@ def same_stamp(stamp):
 
 
 WILDCARDS = "*?["
+
+
+def fresh_reports(before, after):
+    """実行の間に、新しくできたか書き換わったレポート（root からのパス）。消えただけのものは含めない。
+
+    glob に当たるファイルのうち、実行の前と同じものは、前の実行の結果なので、この実行の結果として読まない。
+    モノレポでパッケージごとにテストを動かすと、ほかのパッケージのレポートは古いまま残る。
+    """
+    before = same_stamp(before)
+    return [item[0] for item in same_stamp(after) if item not in before]
+
+
+def scoped_report(entry):
+    """レポートの指定の、フォルダの部分に glob があるか（`packages/*/reports/junit.xml` など）。
+
+    あれば、別々のフォルダ（パッケージ）のレポートが当たりうるので、テストID にフォルダを付ける（parse_junit）。
+    ファイル名だけの glob（`reports/*.xml`）は、同じフォルダなので付けない。
+    """
+    folder = os.path.dirname((entry.get("report") or "").replace("\\", "/"))
+    return any(c in folder for c in WILDCARDS)
 
 
 def may_share_report(first, second):
@@ -478,11 +507,11 @@ def begin_test(payload, root, cwd, retro_dir, config, session_id=None):
 def tree_report(root, retro_dir, entry, start):
     """ワークツリーで動いたテストの結果。(ワークツリー, その絶対パス, 結果, テストのファイル, 注記)。
 
-    実行の前に控えたワークツリーごとのレポートの状態と、今の状態を比べ、書き換わったワークツリーが
-    1つだけなら、そこで動いたとして結果を読む。どのワークツリーも変わっていなければ None を返し、
-    これまでどおり Kiro を起動したフォルダのレポートで判定する。主のフォルダのレポートも変わっていたり、
-    2つ以上のワークツリーで変わっていたりしたら、どの実行の結果か分からないので保留する。
-    実行前の記録にワークツリーの控えが無いとき（この処理を入れる前の版が書いたもの）も None を返す。
+    実行の前に控えたワークツリーごとのレポートの状態と、今の状態を比べ、レポートが新しくできたか書き換わった
+    ワークツリーが1つだけなら、そこで動いたとして、そのファイルだけを読む（fresh_reports）。どのワークツリーも
+    変わっていなければ None を返し、これまでどおり Kiro を起動したフォルダのレポートで判定する。主のフォルダの
+    レポートも書き換わっていたり、2つ以上のワークツリーで書き換わっていたりしたら、どの実行の結果か分からない
+    ので保留する。実行前の記録にワークツリーの控えが無いとき（この処理を入れる前の版が書いたもの）も None を返す。
     """
     if not start or not isinstance(start.get("trees"), dict) or start.get("report") != entry.get("report"):
         return None
@@ -493,18 +522,17 @@ def tree_report(root, retro_dir, entry, start):
         if tree is None:
             continue   # 実行の間に消えたワークツリー
         now = report_stamp(tree, entry)
-        if now and now != same_stamp(before):
-            changed.append((name, tree, now, same_stamp(before)))
+        fresh = fresh_reports(before, now)
+        if fresh:
+            changed.append((name, tree, now, fresh))
     if not changed:
         return None
-    if len(changed) > 1 or report_stamp(root, entry) != same_stamp(start.get("before")):
+    if len(changed) > 1 or fresh_reports(start.get("before"), report_stamp(root, entry)):
         return None, None, None, {}, "ambiguous_test_run"
-    name, tree, now, before = changed[0]
-    if any(item in before for item in now):
-        return name, tree, None, {}, "report_partly_stale"
-    files = sorted(glob.glob(os.path.join(tree, entry["report"]), recursive=True))
+    name, tree, now, fresh = changed[0]
     try:
-        results, test_files = parse_junit(tree, tree, files)
+        results, test_files = parse_junit(tree, tree, [os.path.join(tree, path) for path in fresh],
+                                          scoped_report(entry))
     except (ET.ParseError, OSError):
         return name, tree, None, {}, "report_unreadable"
     # このワークツリーのレポートは、この実行の結果として読んだ。同じ時に動いているほかの実行の控えを
@@ -556,7 +584,14 @@ def note_report_seen(root, retro_dir, entry):
 
 
 def read_test_report(root, cwd, retro_dir, entry, start=None):
-    """設定されたレポートを読む。前回と同じファイルなら古いものとして読まない。"""
+    """設定されたレポートを読む。実行の間に新しくできたか書き換わったファイルだけを、この実行の結果として読む。
+
+    前回読んだときと同じなら、古いものとして読まない。実行の間に1つも書き換わっていなければ、重なった
+    実行があっても `report_stale` にする。取り違える結果が、そもそも無いため（裏で起動した実行の印が残って
+    いるときも、テストが JUnit を書いていないことが「重なり」に見えないようにする）。書き換わっていて、
+    重なった実行があれば、どの実行の結果か分からないので保留する。
+    以前の版は、glob の一部だけが古いと `report_partly_stale` として保留していた（古い記録には残っている）。
+    """
     pattern = entry.get("report")
     if not pattern:
         return None, {}, "no_report_configured"
@@ -571,15 +606,16 @@ def read_test_report(root, cwd, retro_dir, entry, start=None):
         return None, {}, "report_stale"
     if start is None:
         return None, {}, "missing_test_start"
-    if start.get("overlap") or start.get("report") != pattern:
+    if start.get("report") != pattern:
         return None, {}, "ambiguous_test_run"
-    before = same_stamp(start.get("before"))
-    if before == stamp:
+    fresh = fresh_reports(start.get("before"), stamp)
+    if not fresh:
         return None, {}, "report_stale"
-    if any(item in before for item in stamp):
-        return None, {}, "report_partly_stale"
+    if start.get("overlap"):
+        return None, {}, "ambiguous_test_run"
     try:
-        results, test_files = parse_junit(root, cwd, files)
+        results, test_files = parse_junit(root, cwd, [os.path.join(root, path) for path in fresh],
+                                          scoped_report(entry))
     except (ET.ParseError, OSError):
         return None, {}, "report_unreadable"
     state.setdefault("reports", {})[pattern] = stamp
@@ -630,6 +666,8 @@ def shell_events(payload, root, cwd, retro_dir, config):
         }
         if place:
             event["worktree"] = place
+        if results is not None and scoped_report(entry):
+            event["id_scope"] = "report_dir"   # テストID の頭に、レポートのフォルダを付けた（parse_junit）
         if how == "text":
             event["matched"] = "text"  # 起動先ではなく文面で一致。実行か言及かは、ここでは決めない
         if background:

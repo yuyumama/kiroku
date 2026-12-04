@@ -369,7 +369,39 @@ def files_at(repo, run):
     return FileIndex(files)
 
 
-def test_file_candidates(test_id, known_file, index):
+def split_scope(run, test_id):
+    """(レポートのフォルダ, それを除いたテストID)。記録がフォルダを付けていない実行では (None, テストID)。
+
+    レポートの指定のフォルダの部分に glob がある設定（モノレポ）では、記録が、テストID の頭にレポートの
+    フォルダと `::` を付けている（record.py の parse_junit。実行の記録の `id_scope`）。
+    """
+    if run.get("id_scope") == "report_dir" and "::" in test_id:
+        scope, rest = test_id.split("::", 1)
+        return scope, rest
+    return None, test_id
+
+
+def nearest_to(paths, scope):
+    """候補のうち、レポートのフォルダと、上のフォルダを最も多く共有するもの。
+
+    モノレポでは、パッケージごとに同じ相対パスのテストファイルがある（packages/a/tests/test_x.py と
+    packages/b/tests/test_x.py）。レポートを書いたパッケージのものに絞る。どれも共有しなければ、そのまま返す。
+    """
+    folder = [part for part in scope.split("/") if part and part != "."]
+
+    def shared(path):
+        count = 0
+        for mine, theirs in zip(path.split("/")[:-1], folder):
+            if mine != theirs:
+                break
+            count += 1
+        return count
+
+    best = max(shared(path) for path in paths)
+    return {path for path in paths if shared(path) == best} if best else set(paths)
+
+
+def test_file_candidates(test_id, known_file, index, scope=None):
     """テストID から、そのテストが書かれたファイルの候補。分からなければ空の集合。
 
     JUnit の形はランナーごとに違う（docs/retro/judgment-review.md）。
@@ -378,6 +410,8 @@ def test_file_candidates(test_id, known_file, index):
       - classname がモジュール名（pytest の既定、Java）：tests.test_a、com.example.LoginTest。
       - classname が題（jest-junit の既定）やパッケージ（go）：ファイルに結びつかない。
     パスは、末尾が一致するファイルを探す。サブディレクトリで実行したときの相対パスにも当たるようにするため。
+    scope（レポートのフォルダ。split_scope）があれば、候補をそのフォルダに近いものに絞る（nearest_to）。
+    test_id には、フォルダを除いたものを渡す。
     """
     refs = [("path", known_file)] if known_file else []
     classname = test_id.split("::", 1)[0] if "::" in test_id else ""
@@ -401,17 +435,17 @@ def test_file_candidates(test_id, known_file, index):
                 if found:
                     break
         if found:
-            return found
+            return nearest_to(found, scope) if scope else found
     return set()
 
 
-def test_file_changed(test_id, known_file, changed, index):
+def test_file_changed(test_id, known_file, changed, index, scope=None):
     """テストのファイルが変更一覧に含まれるか。分からなければ None。
 
     候補が見つからないとき、同じ名前の候補が複数あって一部だけが変わったときは、どのファイルのテストか
     決まらないので None にする（「変更なし」と断定しない）。
     """
-    candidates = test_file_candidates(test_id, known_file, index)
+    candidates = test_file_candidates(test_id, known_file, index, scope)
     if not candidates:
         return None
     hit = candidates & set(changed)
@@ -490,7 +524,8 @@ def _classify(repo, runs):
                     else:
                         if index not in index_cache:
                             index_cache[index] = files_at(repo, run)
-                        verdict = test_file_changed(test_id, known_file, changed, index_cache[index])
+                        scope, plain = split_scope(run, test_id)   # モノレポでは、レポートのフォルダが付いている
+                        verdict = test_file_changed(plain, known_file, changed, index_cache[index], scope)
                         if verdict:
                             kind, basis = RED, "このテストが最後に通った後に、テストファイルが変更された"
                         else:

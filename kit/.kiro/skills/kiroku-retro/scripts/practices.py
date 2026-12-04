@@ -417,16 +417,15 @@ def check_g3(facts, done):
 
 
 def _skills(facts):
-    home = os.environ.get("KIRO_HOME") or os.path.join(os.path.expanduser("~"), ".kiro")
+    """kiroku 以外の skill の SKILL.md（表示の形）。.kiro/skills/、~/.kiro/skills/ と、Kiro CLI 3.7.1 以降が読む
+    .agents/skills/、~/.agents/skills/（#42）。表示の形にできない場所のものは数えない。"""
     names = []
     for entry in facts.data.get("harness") or []:
         if not entry.get("path", "").replace("\\", "/").endswith("/skills"):
             continue
-        base, prefix = (Path(facts.root), "") if entry.get("scope") == "project" else (Path(home), "~/.kiro/")
         for path in entry.get("files") or []:
-            try:
-                name = prefix + Path(path).relative_to(base).as_posix()
-            except ValueError:
+            name = harness.display(facts.root, entry.get("scope"), path)
+            if os.path.isabs(name):
                 continue
             if name.endswith("/SKILL.md") and not name.startswith(OWN_SKILL):
                 names.append(name)

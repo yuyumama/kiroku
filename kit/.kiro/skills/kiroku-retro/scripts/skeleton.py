@@ -12,6 +12,8 @@ import os
 import re
 from pathlib import Path
 
+import harness
+
 # この形のレポートであることの目印。数字は形式の版。
 #   1：骨組みをスクリプトが書く（最初の形。期間と検証値の表記が違うので、行の照合はしない）
 #   2：型と改善案の主張に引用を付け、検査が引用の実在を確かめる
@@ -149,12 +151,7 @@ def is_draft(text):
 
 
 def _display(root, scope, path):
-    home = os.environ.get("KIRO_HOME") or os.path.join(os.path.expanduser("~"), ".kiro")
-    base, prefix = (Path(root), "") if scope == "project" else (Path(home), "~/.kiro/")
-    try:
-        return prefix + Path(path).relative_to(base).as_posix()
-    except ValueError:
-        return str(path)
+    return harness.display(root, scope, path)
 
 
 def _moment(value, missing):
@@ -197,12 +194,14 @@ def _harness_rows(root, data, version=None):
     rows, own = [], 0
     for entry in data["harness"]:
         scope = SCOPES.get(entry["scope"], entry["scope"])
+        # 読む Kiro の版が限られる所在（.agents/skills/ は Kiro CLI 3.7.1 以降。版13から。#42）には、その版を添える
+        since = "（%s）" % entry["since"] if entry.get("since") else ""
         if entry["status"] == "absent":
-            rows.append("| %s | `%s` | なし | — | — |" % (scope, _display(root, entry["scope"], entry["path"])))
+            rows.append("| %s | `%s`%s | なし | — | — |" % (scope, _display(root, entry["scope"], entry["path"]), since))
             continue
         if entry["status"] != "present":
-            rows.append("| %s | `%s` | 読めない | %s | — |" % (
-                scope, _display(root, entry["scope"], entry["path"]), UNREAD_STATE))
+            rows.append("| %s | `%s`%s | 読めない | %s | — |" % (
+                scope, _display(root, entry["scope"], entry["path"]), since, UNREAD_STATE))
             continue
         shown = 0
         owners = _skill_of(entry) if (version or VERSION) >= 13 else {}
@@ -215,12 +214,14 @@ def _harness_rows(root, data, version=None):
             if owners.get(path, path) != path:
                 continue   # skill の付属のファイル。SKILL.md の行に数を添える
             shown += 1
-            extra = "（付属のファイル %d 個）" % attached[path] if attached[path] else ""
+            notes = ([entry["since"]] if entry.get("since") else []) + (
+                ["付属のファイル %d 個" % attached[path]] if attached[path] else [])
+            extra = "（%s）" % "。".join(notes) if notes else ""
             rows.append("| %s | `%s`%s | あり | %s | %s |" % (
                 scope, name, extra, slot("確認済み／%s" % UNREAD_STATE), slot("役割と読み込みの条件")))
         if not shown:
-            rows.append("| %s | `%s` | あり（比べるファイルなし） | — | — |" % (
-                scope, _display(root, entry["scope"], entry["path"])))
+            rows.append("| %s | `%s`%s | あり（比べるファイルなし） | — | — |" % (
+                scope, _display(root, entry["scope"], entry["path"]), since))
     return rows, own
 
 

@@ -82,7 +82,8 @@ def harness_texts(root, files):
             found.append((name, Path(root) / name, "steering", "project"))
         elif name.split("/")[-1] == "AGENTS.md":
             found.append((name, Path(root) / name, "agents_md", "project"))
-        elif name.startswith(".kiro/skills/") and name.endswith("/SKILL.md"):
+        elif name.startswith((".kiro/skills/", ".agents/skills/")) and name.endswith("/SKILL.md"):
+            # .agents/skills/ は Kiro CLI 3.7.1 以降が読む skill の置き場（版13から。#42）
             found.append((name, Path(root) / name, "skill", "project"))
         elif re.fullmatch(r"\.kiro/hooks/[^/]+\.json", name):
             found.append((name, Path(root) / name, "hooks", "project"))
@@ -768,10 +769,17 @@ def diagnose(root, config, hooks_by_name):
     files = harness.repo_files(root)
     texts = harness_texts(root, files)
     broken, broken_v12 = _broken(root, texts, files)
-    # broken_v12：版12までのレポートの検査に使う D2 の行（ツリー図も行ごと）。今の行と同じなら持たない。
+    found = duplicates(texts)
+    # 版12までは、.agents/skills/ の SKILL.md を診断しなかった（版13から。#42）。そのころの範囲で、もう一度決める。
+    before = [text for text in texts if not text[0].startswith(".agents/")]
+    found_v12 = duplicates(before) if len(before) != len(texts) else found
+    if len(before) != len(texts):
+        broken_v12 = _broken(root, before, files)[1]
+    # broken_v12、duplicates_v12：版12までのレポートの検査に使う D2（ツリー図も行ごと）と D3 の行。今と同じなら持たない。
     return {"unloaded": unloaded_steering(texts, files), "broken": broken,
             "broken_v12": None if broken_v12 == broken else broken_v12,
-            "duplicates": duplicates(texts), "sensors": sensors(root, files, config, hooks_by_name)}
+            "duplicates": found, "duplicates_v12": None if found_v12 == found else found_v12,
+            "sensors": sensors(root, files, config, hooks_by_name)}
 
 
 def burden(data):

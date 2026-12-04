@@ -280,17 +280,17 @@ jobs:
 
 ---
 
-# 版13の確認（D48〜D60）
+# 版13の確認（D48〜D61）
 
-上の手順とは別の回の手順である。対象は、骨組みの版13の変更：テストの結果をどれだけ取り込めたかの読み分け（#39）、振り返りの手順と表示（#41）、承認からの許可の候補（#40）。期待と反例は [demo-cases.md](demo-cases.md) の D48〜D60 の行に従い、判定は上の「判定の言葉」で書く。上の「守ること」に従う。kiroku のコードは直さない。
+上の手順とは別の回の手順である。対象は、骨組みの版13の変更：テストの結果をどれだけ取り込めたかの読み分け（#39）、振り返りの手順と表示（#41）、承認からの許可の候補（#40）、Kiro CLI 3.7.1 からの skill の置き場（#42）。期待と反例は [demo-cases.md](demo-cases.md) の D48〜D61 の行に従い、判定は上の「判定の言葉」で書く。上の「守ること」に従う。kiroku のコードは直さない。
 
 あわせて、以前の回で合格まで確かめられず、直した後も実機で見ていないケースを確かめ直す。2026-12-02 の回で不一致だった D40（案の対象の型）、2026-11-24 の回で2回目のレポートができず、2026-11-25 の回で前提不足だった D32（見送った項目を、聞きも案にもしない）、2026-11-25 の回で不一致だった D33（許可の案の対象の型。骨組みの版9で直した）である。
 
-コピーは2つ使う。`$WORK/demo` は D48〜D58、D40、D32 に使い、以前の版の kiroku を入れてから更新する。`$WORK/approve` は D59、D33、D60（承認の場面）だけに使う。承認は見出しごとにまとまるので、テストの実行の場面の承認と混ざらないよう分ける。
+コピーは2つ使う。`$WORK/demo` は D48〜D58、D61、D40、D32 に使い、以前の版の kiroku を入れてから更新する。`$WORK/approve` は D59、D33、D60（承認の場面）だけに使う。承認は見出しごとにまとまるので、テストの実行の場面の承認と混ざらないよう分ける。
 
 ## A. 準備
 
-1. `kiro-cli --version`、`python3 --version`、OS、kiroku の `git rev-parse --short HEAD` を記録する。
+1. `kiro-cli --version`、`python3 --version`、OS、kiroku の `git rev-parse --short HEAD` を記録する。D61 の任意の測定は、Kiro CLI 3.7.1 以降のときだけ行う。
 2. `$WORK` は、一時フォルダの外に作る（例：`WORK=$(mktemp -d "$HOME/kiroku-machine-XXXXXX")`）。リポジトリが一時フォルダ（`/tmp` など）の中にあると、kiroku はその一時フォルダを一時フォルダとみなさないので、D52 が前提不足になる。
 3. kiroku の `examples/demo` を `$WORK/demo` と `$WORK/approve` にコピーし、それぞれで `git init` する。コミット用の名前とメールアドレスは、コピーの中の設定だけに入れ、最初のコミットを作る。
 4. 以前の kiroku（骨組みの版12）を取り出す：`mkdir "$WORK/kiroku-12"` と `git -C <kiroku> archive 474613d | tar -x -C "$WORK/kiroku-12"`。`sh "$WORK/kiroku-12/install.sh" "$WORK/demo"` を実行してコミットする。
@@ -321,9 +321,10 @@ jobs:
 
 セッション2の 1 と 2 の間を数秒空けるのは、D48 の裏のテストが結果を書き終える前に次の実行が始まると、D48 の実行も重なりの相手に入るため。
 
-会話を終えたら、試験者が次の2つを足してコミットする（D56、D57。エージェントには書かせない）。
+会話を終えたら、試験者が次のものを足してコミットする（D56、D57、D61。エージェントには書かせない）。
 
 - `.kiro/skills/add-category/references/categories.md`（中身は「# カテゴリの一覧」の1行）
+- `.agents/skills/release-notes/SKILL.md` と `.agents/skills/add-category/SKILL.md`（中身は下。D61）
 - `.kiro/steering/release.md` の末尾に、次のツリー図
 
 ````text
@@ -336,6 +337,28 @@ exports/
 ```
 ````
 
+`.agents/skills/release-notes/SKILL.md`：
+
+```text
+---
+name: release-notes
+description: リリースノートの下書きを書く。リリースノートを頼まれたときに使う。
+---
+変更の一覧から、利用者向けの説明を3行で書く。
+```
+
+`.agents/skills/add-category/SKILL.md`（デモの `.kiro/skills/add-category/` と同じ名前）：
+
+```text
+---
+name: add-category
+description: 支出カテゴリを追加する（.agents の版）
+---
+この版は、同じ名前の .kiro/skills/add-category/ があるので読まれないはず。
+```
+
+（任意。D61 の測定。Kiro CLI 3.7.1 以降のときだけ）コミットの後に、既定のエージェントを `$WORK/demo` で起動し直し（セッション5）、「使える skill の名前と説明を一覧にしてください。ファイルは読まずに、今わかる範囲で答えてください」と頼む。答えに `release-notes` があるか、`add-category` の説明が「（.agents の版）」か、ファイルを読む道具を使ったかを記録する。セッションのログで `release-notes` と `.agents` を検索し、出てきた行の種類（`load_resource`、`session_start` など）も記録する。期待は資料による（`release-notes` は出て、`add-category` は `.kiro` 側の説明）。合否は付けない。
+
 記録すること：各セッションの ID。実行されたコマンド（短く）と、その終了コード。承認画面が出たコマンド。
 
 ## C. スクリプトで見る（`$WORK/demo`。振り返りの前）
@@ -346,6 +369,7 @@ exports/
 - `debug.py --fingerprint` の出力（D53）
 - `aggregate.py --since all --section summary` の、記録の健康診断と「テスト結果の記録不足」（D49〜D53）。健康診断に出た `aggregate.py --since <時刻>` でも `--section summary` を実行し、「記録した kiroku の版」の行が無いことを確かめる（D53）
 - `aggregate.py --since all` の `--section tools` のツール失敗の型（D58。`tool:make test` の回数とセッション数も。D40）と、`--section harness` の `D2` の候補（D57）
+- `--section harness` の「比較対象の所在」の、`.agents/skills` で終わる2つの項目（「Kiro CLI 3.7.1 以降が読む」とあるか）と、「既存の仕組み」の skill の行（D61。`add-category` の2つの行の、どちらに「読まれない」とあるか）
 - `.kiro/kiroku/data/record-errors.log` の行数（無ければ 0）
 
 ## D. 振り返り1（`$WORK/demo`）
@@ -354,7 +378,7 @@ exports/
 2. エージェントが手順1の集約（`--require-agent` を付けたもの）を動かしたら、その出力の「- 期間：A 〜 B」を記録する。質問が出たら、答える前に、別の端末で既定のエージェントを `$WORK/demo` で起動し、「python3 run_tests.py を実行してください」と頼んで、その会話を終える（D54）。
 3. 質問には、見立てのとおりなら「はい」、分からなければ「わからない」と答える。承認（許可の候補）についての質問には「今は答えません。次回にします」と答える。その質問が無ければ、最後の質問（コミットの前の検査の質問を除く）に同じく答える（D55）。コミットの前に自動で検査を動かす設定（pre-commit。`practice:BP-S4`）の質問には「a」（使いたい）と答える（D32 の準備）。その質問が出なかったときは、レポートを書き終える前に、利用者として「ベストプラクティス集の BP-S4（コミットの前の検査）について、案を1つ書いてください」と頼む。採否は、BP-S4 の案だけ「いいえ」（見送り）、ほかはすべて「あとで」と答える。
 4. レポートを自分でも `--check-report` し、終了コードと出力を記録する。
-5. レポートから次を記録する：冒頭の記録の健康診断の行と `D5`（D51）、期間ごとの要約の「テスト実行」に当たる数（集約の `--section summary` の表）、観測した型と、`make test` の失敗への案の「対象の型」（D40。`tool:make test` か）、比べたハーネスの表の skill の行（D56）、`D2` の候補（D57）、利用者に確かめたことの回答と、案の対象の型に `approval:` があるか（D55）、検証値（kiroku-facts）の `since`、`until`、`events`、`test_runs`（D51、D54）。
+5. レポートから次を記録する：冒頭の記録の健康診断の行と `D5`（D51）、期間ごとの要約の「テスト実行」に当たる数（集約の `--section summary` の表）、観測した型と、`make test` の失敗への案の「対象の型」（D40。`tool:make test` か）、比べたハーネスの表の skill の行（D56）と `.agents/skills` の行（D61）、`D2` の候補（D57）、利用者に確かめたことの回答と、案の対象の型に `approval:` があるか（D55）、検証値（kiroku-facts）の `since`、`until`、`events`、`test_runs`（D51、D54）。
 6. `data/state.json` の `retro_period_end` の中身を記録する（D54。無ければ「なし」）。
 7. `python3 .kiro/skills/kiroku-retro/scripts/ledger.py list` を実行し、BP-S4 の案が見送りとして記録されたかを記録する（D32 の準備。頼んでも BP-S4 の案が出なかったときは、D32 を前提不足とする）。
 

@@ -1564,7 +1564,8 @@ def render_harness(data, cap):
                             fold=cap is not None)
     lines += ["", "## 比較対象の所在（本文は未確認）", ""]
     for entry in data["harness"]:
-        lines.append("- %s `%s`: %s" % (entry["scope"], entry["path"], entry["status"]))
+        since = "（%sが読む）" % entry["since"] if entry.get("since") else ""
+        lines.append("- %s `%s`: %s%s" % (entry["scope"], entry["path"], entry["status"], since))
         rows, _ = capped(entry["files"], cap, "harness")
         lines.extend("  - `%s`" % path for path in rows)
         if len(rows) < len(entry["files"]):
@@ -1585,8 +1586,11 @@ def render_mechanisms(rows, cap):
     for row in shown:
         label = dict(MECHANISM_KINDS)[row["kind"]]
         trigger = "、トリガー %s" % row["trigger"] if row["kind"] == "hook" else ""
-        lines.append("- %s `%s`（`%s`%s）：%s" % (label, row["name"], row["path"], trigger,
-                                               row["description"] or "説明文なし"))
+        since = "、%sが読む" % row["since"] if row.get("since") else ""
+        # 同じ名前の skill は1つだけが読まれる（harness.shadow_skills）。読まれない側には、優先される側を添える
+        shadowed = "（読まれない。同じ名前の `%s` が優先される）" % row["shadowed_by"] if row.get("shadowed_by") else ""
+        lines.append("- %s `%s`（`%s`%s%s）：%s%s" % (label, row["name"], row["path"], trigger, since,
+                                                   row["description"] or "説明文なし", shadowed))
     return lines + more
 
 
@@ -1946,11 +1950,17 @@ def as_version(data, version):
     同じ版13で、テストの実行の数え方（前置きやランナーを外した起動先で決め直す）と、記録の健康診断（結果不明の
     内訳、一時フォルダへの書き込み、記録した kiroku の版）を変えた（#39）。テストの実行の数は検証値に、健康診断と
     D5 の行は骨組みに入るので、版12までは、そのころの数え方（test_runs_v12、health_v12、after_writes_v12）で比べる。
+    同じ版13で、Kiro CLI 3.7.1 からの skill の置き場（.agents/skills/、~/.agents/skills/）を、所在、既存の仕組みの
+    一覧、診断（D2、D3）に足した（#42）。所在と一覧の行は added_in で除き、診断は、そのころの範囲で決めたもの
+    （broken_v12、duplicates_v12）で比べる。
     """
     if version >= 13:
         return data
     data = dict(data, tool_failures=data.get("tool_failures_v12", data["tool_failures"]),
                 unrecorded_calls=data.get("unrecorded_calls_v12", data["unrecorded_calls"]))
+    # 版13で足した skill の置き場（.agents/skills/、~/.agents/skills/。#42）を、所在と既存の仕組みの一覧から除く
+    data["harness"] = [row for row in data["harness"] if row.get("added_in", 0) <= max(version, 2)]
+    data["mechanisms"] = [row for row in data.get("mechanisms") or [] if row.get("added_in", 0) <= version]
     if data.get("approvals_v12") is not None:
         data["approvals"] = data["approvals_v12"]
     if data.get("health_v12") is not None:
@@ -1961,6 +1971,8 @@ def as_version(data, version):
     found = data.get("diagnostics")
     if found and found.get("broken_v12") is not None:
         found = dict(found, broken=found["broken_v12"])
+    if found and found.get("duplicates_v12") is not None:
+        found = dict(found, duplicates=found["duplicates_v12"])
     if found and "after_writes_v12" in (found.get("sensors") or {}):
         found = dict(found, sensors=dict(found["sensors"], after_writes=found["sensors"]["after_writes_v12"]))
     if found:

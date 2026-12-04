@@ -48,6 +48,19 @@ def earlier(text, version):
     if version < 13:
         text = text.replace("\n## 前回の未判断の案\n", "\n## 引き継がなかった案\n").replace(
             "。引き継いだ案は、上の改善案の節にあります。", "。")
+        # 版13で足した skill の置き場（.agents/skills/、~/.agents/skills/。#42）は、以前の版の表と検証値に無い
+        lines, facts = [], False
+        for line in text.split("\n"):
+            if line.startswith("| ") and ("`.agents/skills" in line or "`~/.agents/skills" in line):
+                continue
+            if facts:
+                found = json.loads(line)
+                found["harness"] = [row for row in found.get("harness") or []
+                                    if not row["path"].replace("\\", "/").endswith("/.agents/skills")]
+                line = json.dumps(found, ensure_ascii=False)
+            facts = line.strip() == "```kiroku-facts"
+            lines.append(line)
+        text = "\n".join(lines)
     return text
 
 
@@ -827,7 +840,7 @@ class CitationTest(SkeletonTest):
                                    "`/etc/hostname`「localhost」")
         code, out = self.result("なし", outside)
         self.assertEqual(code, 1)
-        self.assertIn("リポジトリと ~/.kiro の外", out)
+        self.assertIn("リポジトリと ~/.kiro（~/.agents/skills）の外", out)
         gone = self.TYPE % ("", "未確認", "なし")
         code, out = self.result(gone.replace("sess_talk", "sess_missing"))
         self.assertEqual(code, 1)

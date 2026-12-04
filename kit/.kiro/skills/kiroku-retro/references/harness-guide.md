@@ -69,7 +69,8 @@ steering が合うのは、人の判断が要る方針、前提知識、仕組�
   良い例：「プルリクエストをセキュリティの観点でレビューする。PR のレビューを頼まれたときに使う」。悪い例：「コードレビューを手伝う」。
 - `SKILL.md` は手順に絞ります。詳しい資料は `references/` に、決定的な処理は `scripts/` に置きます。
 - 名前はフォルダ名と同じにします（小文字、数字、ハイフン）。
-- プロジェクト内の skill は、同名のユーザー共通の skill より優先されます。
+- プロジェクト内の skill は、同名のユーザー共通の skill より優先されます。同じ範囲では、`.kiro/skills/` の skill が、同じ名前の `.agents/skills/` の skill より優先されます（[Agent Skills](https://kiro.dev/docs/skills/)）。
+- `.agents/skills/` と `~/.agents/skills/` の skill は、Kiro CLI 3.7.1 以降だけが読みます（IDE は資料に無い）。新しく作る skill の置き場は `.kiro/skills/` にします（資料で、IDE、CLI、Web、Mobile のすべてが読む）。ほかの道具と共有するために `.agents/skills/` に skill を置いているリポジトリでは、そこに足す案にし、Kiro CLI 3.7.1 以降でしか読まれないことを書きます。
 
 ## hook の案
 

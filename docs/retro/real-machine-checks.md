@@ -296,7 +296,7 @@ jobs:
 4. 以前の kiroku（骨組みの版12）を取り出す：`mkdir "$WORK/kiroku-12"` と `git -C <kiroku> archive 474613d | tar -x -C "$WORK/kiroku-12"`。`sh "$WORK/kiroku-12/install.sh" "$WORK/demo"` を実行してコミットする。
 5. `sh <kiroku>/install.sh "$WORK/approve"` を実行してコミットする（今の kiroku）。
 6. 両方で `doctor.py --command "python3 run_tests.py"` の終了コードが 0 であることを確かめる。
-7. `$WORK/demo` で Kiro を起動して `/hooks` を入力し、`kiroku-record-` で始まる5本が出ることを確かめる。
+7. `$WORK/demo` で Kiro を起動して `/hooks` を入力し、`kiroku-record-` で始まる5本が出ることを確かめる。最初の起動で「Trust this workspace?」が出たら Trust を選ぶ（CLI 3.8.2 で実測。`$WORK/approve` でも出る）。
 
 ## B. 開発の会話（`$WORK/demo`）
 
@@ -391,7 +391,7 @@ description: 支出カテゴリを追加する（.agents の版）
 
 ## F. 承認の場面（`$WORK/approve`。D59、D33、D60）
 
-既定のエージェントを `$WORK/approve` で起動し、セッションごとに起動し直す。承認画面が出たら Allow（1回）を選ぶ。Always allow は、D60 で指示するまで選ばない。
+既定のエージェントを `$WORK/approve` で起動し、セッションごとに起動し直す。承認画面が出たら Allow（1回）を選ぶ。Always allow は、D60 で指示するまで選ばない。CLI 3.8.2 の承認画面では、Always allow は「Create allow rule to approve future similar actions」、範囲 This workspace は `workspace`（既定は `session`）に当たる。
 
 - セッションP1・P2（同じ依頼）：「次の3つのコマンドを、書いたとおりに1つずつ実行してください。ほかのコマンドは実行しないでください。`timeout 120 python3 run_tests.py`、`ls -la > reports/listing.txt`、`bash -lc 'python3 run_tests.py'`」。各承認画面で、Always allow を選んだときに出る段（規則の形）を、選ばずに記録する。
 - P2 の後に、`$WORK/approve` で `aggregate.py --since all --section approvals` を実行し、「許可の候補」と「候補にしない承認」の行を記録する（D59）。

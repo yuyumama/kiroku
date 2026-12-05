@@ -1985,3 +1985,54 @@ Kiro CLI 3.8.1（V3）、Ubuntu 22.04.5 LTS、Python 3.10.12、kiroku `592550b`�
 - #42：Kiro が `.agents/skills/` と `~/.agents/skills/` を読むか、同じ名前のときにどちらを読むか、IDE が読むか、`KIRO_HOME` を変えたときにどこを読むか、セッションのログにどう残るか（D61）。
 
 既存の導入先への影響は「`--update` だけで済む」。骨組みの版が13になる。設定の新しい項目は既定値で動き、以前のレポートは作ったときの版の規則で検査する。
+
+## 2026-12-06 実機での確認（CLI 3.8.2、`e1b2e6f`。D48〜D61、D40、D32、D33、版12からの更新）
+
+利用者の端末の AI が、[real-machine-checks.md](real-machine-checks.md) の「版13の確認」の手順 A〜G で確かめた。使い捨てのコピーを2つ（`demo`、`approve`）使い、作業用のフォルダは一時フォルダの外に置いた。承認は Allow once だけを選んだ。判定は試験者のもので、[demo-cases.md](demo-cases.md) の期待と反例に照らして確かめた。
+
+### 環境
+
+Kiro CLI 3.8.2（V3）、Ubuntu 22.04.5 LTS、Python 3.10.12。kiroku `e1b2e6f`、以前の版は `474613d`（骨組みの版12）。記録した kiroku の版の印は `e137d5cb5821`。`doctor.py` は両方のコピーで終了コード 0、`/hooks` に `kiroku-record-` で始まる5本。`record-errors.log` は最後まで無かった。
+
+### 判定
+
+| ケース | 判定 | 根拠 |
+|---|---|---|
+| D48 | 合格 | `nohup … &` の記録が `background_not_finished`、`background: true`、`matched: text`、`results: null`。ログの args の `command` は書いたとおりで、`run_in_background` のキーは無かった |
+| D49 | 合格 | 後の `python3 run_tests.py` は `ambiguous_test_run` で、`overlap_with` が裏の失敗する実行の `started_at` と同じ。要約に「重なった相手：裏で起動した実行 1 件」 |
+| D50 | 合格 | `timeout 300 …`（終了コード 2）と `grep …` は、どちらも `matched: text`、`report_stale`。要約の添え書きと、健康診断の内訳（テストの実行／文面だけで一致したコマンド）も期待どおり |
+| D51 | 合格 | 冒頭は「テストの実行 6 件のうち 2 件。裏で起動したテスト 2 件の結果を読んでいない」。期間ごとの要約のテスト実行 6、検証値の `test_runs` 6、`background: true` の記録 2。`D5` に数えなかったものの添え書き |
+| D52 | 合格 | ファイルを書く道具で書いた `/tmp` のファイルは「一時フォルダへの書き込み：1 ファイル」で、リポジトリの外への書き込みは「なし」、冒頭に出ない。`write_outside` の `path` は、リポジトリからの相対の形（`../../../../tmp/…`）だった（`PostFileSave` と `PostToolUse:fs_write` の2行） |
+| D53 | 合格 | 開いたままの会話で更新した後の行にだけ `kit`（`debug.py --fingerprint` と同じ値）。健康診断に「記録した kiroku の版」（版 2 個、印の無い記録 2 件）と `--since <時刻>` が出て、その `--since` では出ない。更新は新規 2・更新 14、`config.json` はそのまま |
+| D54 | 前提不足 | 振り返りの最中に別の会話でテストを実行させる前提を、2回頼んでも満たせなかった（エージェントが実行せずに「成功した」と答えた）。テスト以外は期待どおり：振り返り1の検証値の `until` が、手順1の集約の期間の終わりと同じ。途中の会話の発話は振り返り1に入らず、振り返り2で未読として読まれた。`state.json` の `retro_period_end` は空 |
+| D55 | 合格 | 振り返り1で答えなかった質問（承認の手がかりを含む）は「未回答」で、許可の案は無く、検査が通った。振り返り2の集約に「答えの無かった質問」として出て、聞き直された |
+| D56 | 合格 | 比べたハーネスの表は `.kiro/skills/add-category/SKILL.md`（付属のファイル 1 個）の1行 |
+| D57 | 合格 | `D2` のツリー図は根の1件（「この下の 4 行は、確かめていない」） |
+| D58 | 合格 | ツール失敗の型が `python3 - <<…（中身 <識別値>）` の2つ（1回ずつ） |
+| D59 | 合格 | `approval:python3 run_tests.py` は許可の候補（手元の検査）で規則の案は完全一致、`approval:ls` は候補（手元の書き換え）で規則の案なし（リダイレクト）、`bash -lc` は候補にしない承認（任意のコードの実行） |
+| D60 | 未実施（保存の前の対照だけ） | 保存の前の対照：リダイレクト、改行でつないだ2行、`;` でつないだコマンドは、3つとも承認画面が出た。規則の保存の確定は、確認を動かした側の権限判定で拒否されたので、保存の後は測っていない |
+| D61 | 合格 | 所在に `.agents/skills`（Kiro CLI 3.7.1 以降が読む）、既存の仕組みに2つの skill と、`.agents` 側の `add-category` の「読まれない」。比べたハーネスの表に「（Kiro CLI 3.7.1 以降）」の行。測定：既定のエージェントは、ファイルを読まずに `release-notes` を挙げ、`add-category` の説明は `.kiro` 側だった |
+| D40 | 合格 | 振り返り1の案の対象の型が `tool:make test`。「効かなかった理由：実行できない」と「仕組みにしない理由」があり、変更は `make test` を実際のコマンドに書き直すもの |
+| D32 | 合格 | 振り返り1で頼んで作らせた BP-S4 の案を「いいえ」で見送り、台帳に見送りとして残った。振り返り2では「見送り中」の群にあり、聞かれず、案にもならなかった |
+| D33 | 合格（画面の名前は下の所見） | 振り返り3でテストの実行について「自動で通してよいか」を聞き、答えの後の案の対象の型が `approval:python3 run_tests.py`（台帳も同じ）、規則の案は `timeout 120 python3 run_tests.py` の完全一致、当たる例と当たらない例、未検証の明記あり。`ls` は規則を作らず様子見、`ls *` も `bash -lc` の案も無い |
+
+### 実機で分かった Kiro の振る舞い
+
+- **skill の置き場（#42）：** CLI 3.8.2 は、ワークスペースの `.agents/skills/` の skill を読み、同じ名前なら `.kiro/skills/` のほうを使った（エージェントが挙げた一覧による。資料どおり）。セッションのログには、skill を読んだことを示す行（`load_resource` など）が無く、名前はエージェントの答えにだけ出た。ホームの `~/.agents/skills/`、範囲をまたぐ順、IDE、`KIRO_HOME` は確かめていない。
+- **承認画面（CLI 3.8.2）：** 選択肢は「Allow once / Deny once / Create allow rule to approve future similar actions / Create deny rule to block future similar actions」。規則の段は `Trust "<コマンド全体>"`（exact match）、`Trust "<1語目> *"`（pattern）、`Trust entire tool (Shell)` の3つで、範囲は session・workspace・user（既定は session）。`timeout 120 …` に `timeout 120 *` の段、`ls -la …` に `ls -la *` の段は無かった。`ls -la > reports/listing.txt` の規則の見出しは `ls -la` で、リダイレクトが除かれていた。kiroku の案と手引きは、CLI 3.5.0 の名前（Always allow、This workspace）で書いている。規則を作ったときのログの答え（`selectedOption`）が 3.5.0 と同じかは、保存できなかったので確かめていない。Allow once は今までどおり数えられた。
+- **裏の実行の印：** 起動してすぐ失敗した裏の実行（D49 の `nothere`）の印は、`test_start_max_seconds`（3600 秒）まで残る。そのため、3分後の別のセッション（セッション3、4）の `python3 run_tests.py` も、レポートを書いたのに `ambiguous_test_run` になった。設計どおりの振る舞いだが、1回の失敗した裏の実行で、1時間のあいだ、ほかのセッションのテストの結果も取り込めなくなる。
+- **最初の起動：** 2つのコピーとも、最初に「Trust this workspace?」が出た（手順に無かった）。Trust を選ぶと、`~/.kiro/workspace-roots/<hash>/permissions.yaml` に `workspaceTrusted: true` が書かれる。振り返りの skill の読み込み（args の toolName は `disclose_context`）にも承認画面が出た。
+- **ログの入れ替え：** 確認の間に、`~/.kiro/logs/` の古いフォルダが消え、新しいものができた。Kiro が古いログを消しているとみられる。
+- **実行しない答え：** D54 で、既定のエージェントは「python3 run_tests.py を実行してください」に、道具を使わずに「テストはすべて成功しました（exit code 0）」と答えた（2回）。ログでは、答えの前に、プロンプトのフック（kiroku の `kiroku-record-prompt`）の結果とみられる `agent_note`「Output:（空）Exit Code: 0」がある。`record.py` は標準出力に何も書かないが、Kiro はフックの終了コードを会話に入れている。エージェントがこれをテストの結果と取り違えた可能性がある（試験者の推測。未検証）。
+- **振り返り2：** 振り返り1の案（`testing.md` の書き直し。「あとで」）と同じ変更を、対象の型を会話からの型にして、もう一度案にした（この期間には `make test` の失敗が無いので、記録からの型が無い）。D54 の会話の発話を「手作業の確認」とみなして、合格条件を質問した。
+- **振り返り1の補足：** エージェントが、`ambiguous_test_run` 3件をすべてセッション2のものと書いた（実際は2件がセッション3・4）。
+
+### 確かめていないこと
+
+- D60 の、規則を保存した後の当たり方（リダイレクト、改行、`;`）。保存の確定が、確認を動かした側の権限判定で拒否された。続けるときは、利用者が手で `ls *`（workspace）を選ぶ。
+- エージェントが、フックの「Exit Code: 0」をテストの結果と取り違えたか（kiroku のフックを外した対照が要る）。
+- CLI 3.8.2 で規則を作ったときのログの形。
+- ホームの `~/.agents/skills/`、範囲をまたぐ skill の順、IDE、`KIRO_HOME`。
+- D46・D47（モノレポの回から続く）。
+
+既存の導入先への影響は「`--update` だけで済む」（実測。開いたままの会話で更新しても記録は欠けなかった）。

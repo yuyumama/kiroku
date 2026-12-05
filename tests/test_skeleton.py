@@ -38,6 +38,32 @@ NINTH_FORMAT_VERSION = "8d6984c"   # 版9の骨組みを作っていた main（�
 REPO = Path(__file__).resolve().parents[1]
 
 
+def earlier(text, version):
+    """今の版の骨組みから書いたレポートを、以前の版で作ったレポートの形にする（目印と、版で変わった見出し）。
+
+    版13で、前回の未判断の案の節の見出しを「引き継がなかった案」から「前回の未判断の案」に変えた（#41）。
+    以前の版のレポートは、以前の見出しのまま保存されているので、目印だけでなく見出しも戻す。
+    """
+    text = text.replace(skeleton.MARK, "<!-- kiroku-report:%d -->" % version)
+    if version < 13:
+        text = text.replace("\n## 前回の未判断の案\n", "\n## 引き継がなかった案\n").replace(
+            "。引き継いだ案は、上の改善案の節にあります。", "。")
+        # 版13で足した skill の置き場（.agents/skills/、~/.agents/skills/。#42）は、以前の版の表と検証値に無い
+        lines, facts = [], False
+        for line in text.split("\n"):
+            if line.startswith("| ") and ("`.agents/skills" in line or "`~/.agents/skills" in line):
+                continue
+            if facts:
+                found = json.loads(line)
+                found["harness"] = [row for row in found.get("harness") or []
+                                    if not row["path"].replace("\\", "/").endswith("/.agents/skills")]
+                line = json.dumps(found, ensure_ascii=False)
+            facts = line.strip() == "```kiroku-facts"
+            lines.append(line)
+        text = "\n".join(lines)
+    return text
+
+
 def old_scripts(destination, version=OLD_VERSION):
     """以前の版のスクリプトを git の履歴から取り出す。履歴が無ければ None。"""
     archive = subprocess.run(["git", "-C", str(REPO), "archive", version, "kit/.kiro/skills/kiroku-retro/scripts"],
@@ -199,6 +225,46 @@ class SkeletonTest(SkeletonBase):
         self.assertEqual(self.check(path, self.fill(text)).returncode, 0)
         self.assertEqual([p["id"] for p in aggregate.aggregate(self.root)["pending"]], [path.stem + "#P1"])
         self.assertEqual(self.check(path, self.fill(text)).returncode, 0)
+
+    def test_the_previous_pending_section_is_named_after_its_content(self):
+        """#41 の6：この節には、前回の未判断の案がすべて並ぶ（引き継いだ案も）。見出しを中身に合わせる（版13から）。"""
+        self.report("2026-11-01-0900", OLD_REPORT)
+        path, text = self.new_report()
+        self.assertIn("\n## 前回の未判断の案\n\n前回のレポートの未判断の案は、次の 1 件です。"
+                      "引き継いだ案は、上の改善案の節にあります。\n- `2026-11-01-0900#P1` 以前の案\n", text)
+        self.assertNotIn("引き継がなかった案", text)
+        self.assertIn("- 載せなかった案と理由：" + skeleton.slot("上のうち、今回のレポートに載せなかったものと、"
+                                                         "その理由。すべて引き継いだなら「なし」"), text)
+        self.assertEqual(self.check(path, self.fill(text)).returncode, 0)
+        # 版12までのレポートは、以前の見出しのまま検査を通り、今の見出しに書き換えたものは通らない
+        self.assertEqual(self.check(path, earlier(self.fill(text), 12)).returncode, 0)
+        renamed = self.fill(text).replace(skeleton.MARK, "<!-- kiroku-report:12 -->")
+        done = self.check(path, renamed)
+        self.assertEqual(done.returncode, 1, done.stdout)
+        self.assertIn("スクリプトが書いた行が、消えているか、書き換えられています：## 引き継がなかった案", done.stdout)
+
+    def test_a_skill_is_one_row_with_the_number_of_its_attached_files(self):
+        """#41 の5：skill は SKILL.md の1行にし、付属のファイル（references/・scripts/・assets/）は数だけ添える（版13から）。
+
+        Kiro は起動時に skill の名前と説明だけを読み、付属のファイルは必要なときに読む（kiro.dev/docs/skills/）。
+        付属のファイルごとに「確認の状態」と「役割と読み込みの条件」を書かせない。
+        """
+        for name in ("references/steps.md", "references/checklist.md", "scripts/bump.py", "assets/template.txt"):
+            self.write(".kiro/skills/add-category/" + name, "x\n")
+        self.write(".kiro/skills/loose/notes.md", "SKILL.md の無いフォルダ\n")
+        path, text = self.new_report()
+        self.assertIn("| プロジェクト内 | `.kiro/skills/add-category/SKILL.md`（付属のファイル 4 個） | あり | "
+                      + skeleton.slot("確認済み／未確認"), text)
+        self.assertNotIn("add-category/references", text.split("```kiroku-facts", 1)[0])
+        self.assertIn("| プロジェクト内 | `.kiro/skills/loose/notes.md` | あり |", text)   # SKILL.md が無ければ1行ずつ
+        self.assertEqual(self.check(path, self.fill(text)).returncode, 0)
+        # 付属のファイルも、一歩先の改善案と質問の手がかりにできる（比べたハーネスの表のファイル）
+        self.assertIn(".kiro/skills/add-category/references/steps.md",
+                      skeleton.table_paths(self.root, aggregate.aggregate(self.root)))
+        # 版12までのレポートは、付属のファイルも1行ずつ並ぶ骨組みで検査する
+        data = aggregate.as_version(aggregate.aggregate(self.root), 12)
+        rows = [row for row in skeleton._harness_rows(self.root, data, 12)[0] if "add-category" in row]
+        self.assertEqual(len(rows), 5, rows)
 
     def test_new_report_replaces_an_untouched_draft_but_not_a_started_one(self):
         path, text = self.new_report()
@@ -523,12 +589,12 @@ class OneStepTest(SkeletonBase):
                                  "`.kiro/steering/testing.md`") + \
             "\n- 引用（ファイル）：`.kiro/steering/testing.md`「テストは make test で実行する。」"
         path, body = self.written(clued)
-        body = body.replace(skeleton.MARK, "<!-- kiroku-report:5 -->")
+        body = earlier(body, 5)
         done = self.check(path, body)
         self.assertEqual(done.returncode, 1, done.stdout)
         self.assertIn("集約にある型か診断値（`D1:…` など）を1つ以上", done.stdout)
         path, body = self.written(ONE_STEP)
-        done = self.check(path, body.replace(skeleton.MARK, "<!-- kiroku-report:5 -->"))
+        done = self.check(path, earlier(body, 5))
         self.assertEqual(done.returncode, 0, done.stdout)
 
     def test_a_well_formed_one_step_proposal_passes_and_is_a_proposal_in_the_ledger(self):
@@ -774,7 +840,7 @@ class CitationTest(SkeletonTest):
                                    "`/etc/hostname`「localhost」")
         code, out = self.result("なし", outside)
         self.assertEqual(code, 1)
-        self.assertIn("リポジトリと ~/.kiro の外", out)
+        self.assertIn("リポジトリと ~/.kiro（~/.agents/skills）の外", out)
         gone = self.TYPE % ("", "未確認", "なし")
         code, out = self.result(gone.replace("sess_talk", "sess_missing"))
         self.assertEqual(code, 1)

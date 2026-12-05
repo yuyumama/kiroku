@@ -12,6 +12,8 @@ import os
 import re
 from pathlib import Path
 
+import harness
+
 # この形のレポートであることの目印。数字は形式の版。
 #   1：骨組みをスクリプトが書く（最初の形。期間と検証値の表記が違うので、行の照合はしない）
 #   2：型と改善案の主張に引用を付け、検査が引用の実在を確かめる
@@ -33,7 +35,19 @@ from pathlib import Path
 #       案に「効かなかった理由」、常時読み込みが目安を超えているときに常時読み込みのファイルか新しい steering・
 #       AGENTS.md を対象にする案に「削る・移すもの」を求める。目安を超えているときは、案の節の頭にスクリプトがそう書く
 #       （骨組みを作った時点の控えから）
-VERSION = 12
+#   13：承認の区分と見出しの作り方を変える（前置きとシェルの -c を外す、改行・heredoc・リダイレクトを読む。
+#       許可の候補が変わるので、検証値が変わる。approvals_v12 に版12までの作り方を残す）。approval: を対象の型に
+#       した案に、利用者が答えた質問（回答と引用（回答））を求める（answers.consent）。
+#       失敗の見出しの作り方も変える（commands.failure_key。heredoc や改行を含む -c・-e で中身を渡すスクリプトを
+#       中身の識別値で分け、代入だけの部分と for・[ の頭を飛ばす。commands_v12 に版12までの作り方を残す）。
+#       D2 の候補で、ディレクトリツリーの図の行を、ツリーとして読む（版12までの D2 は diagnose の broken_v12）。
+#       前回の未判断の案の節の見出しを「引き継がなかった案」から「前回の未判断の案」に変え、比べたハーネスの表で、
+#       skill の付属のファイルを SKILL.md の行にまとめる。--debug で記録の健康診断に欠けがあるとき、不具合の候補を
+#       「なし」だけにしない（#41）。
+#       テストの実行を、前置きとランナーを外した起動先で決め直して数え（検証値の test_runs と D5 が変わる）、
+#       記録の健康診断に、取り込めた数（冒頭の行）、結果不明の内訳、一時フォルダへの書き込み、記録した kiroku の版を
+#       出す（#39。版12までは aggregate の test_runs_v12・after_writes_v12・health_v12 で比べる）
+VERSION = 13
 SUMMARY_HEADING = "## まとめ"
 PRACTICES_HEADING = "## ベストプラクティス集との照らし合わせ"
 ONE_STEP_HEADING = "## 一歩先の改善案"
@@ -137,12 +151,7 @@ def is_draft(text):
 
 
 def _display(root, scope, path):
-    home = os.environ.get("KIRO_HOME") or os.path.join(os.path.expanduser("~"), ".kiro")
-    base, prefix = (Path(root), "") if scope == "project" else (Path(home), "~/.kiro/")
-    try:
-        return prefix + Path(path).relative_to(base).as_posix()
-    except ValueError:
-        return str(path)
+    return harness.display(root, scope, path)
 
 
 def _moment(value, missing):
@@ -158,29 +167,61 @@ def _moment(value, missing):
     return moment.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
 
 
-def _harness_rows(root, data):
+def _skill_of(entry):
+    """skills の所在のファイルを、skill（SKILL.md のあるフォルダ）ごとに分ける。{ファイル: その skill の SKILL.md}。
+
+    Kiro の資料（kiro.dev/docs/skills/、2026-11-30 更新）では、skill は SKILL.md のあるフォルダで、scripts/・
+    references/・assets/ は任意の付属のファイル。起動時は名前と説明だけを読み、付属のファイルは必要なときだけ読む。
+    付属のファイルは、それぞれが読み込みの条件を持つものではないので、比較表では SKILL.md の行にまとめる（版13から）。
+    SKILL.md の無いフォルダのファイルは、これまでどおり1行ずつ出す。
+    """
+    if os.path.basename(str(entry["path"])) != "skills":
+        return {}
+    folders = {os.path.dirname(path): path for path in entry["files"] if os.path.basename(path) == "SKILL.md"}
+    owners = {}
+    for path in entry["files"]:
+        folder = os.path.dirname(path)
+        while folder not in folders and os.path.dirname(folder) != folder \
+                and os.path.normpath(folder) != os.path.normpath(str(entry["path"])):
+            folder = os.path.dirname(folder)
+        if folder in folders:
+            owners[path] = folders[folder]
+    return owners
+
+
+def _harness_rows(root, data, version=None):
+    """比べたハーネスの表の行。版13から、skill は SKILL.md の1行にまとめ、付属のファイルの数を添える。"""
     rows, own = [], 0
     for entry in data["harness"]:
         scope = SCOPES.get(entry["scope"], entry["scope"])
+        # 読む Kiro の版が限られる所在（.agents/skills/ は Kiro CLI 3.7.1 以降。版13から。#42）には、その版を添える
+        since = "（%s）" % entry["since"] if entry.get("since") else ""
         if entry["status"] == "absent":
-            rows.append("| %s | `%s` | なし | — | — |" % (scope, _display(root, entry["scope"], entry["path"])))
+            rows.append("| %s | `%s`%s | なし | — | — |" % (scope, _display(root, entry["scope"], entry["path"]), since))
             continue
         if entry["status"] != "present":
-            rows.append("| %s | `%s` | 読めない | %s | — |" % (
-                scope, _display(root, entry["scope"], entry["path"]), UNREAD_STATE))
+            rows.append("| %s | `%s`%s | 読めない | %s | — |" % (
+                scope, _display(root, entry["scope"], entry["path"]), since, UNREAD_STATE))
             continue
         shown = 0
+        owners = _skill_of(entry) if (version or VERSION) >= 13 else {}
+        attached = collections.Counter(owner for path, owner in owners.items() if path != owner)
         for path in entry["files"]:
             name = _display(root, entry["scope"], path)
             if entry["scope"] == "project" and name.startswith(OWN_FILES):
                 own += 1
                 continue
+            if owners.get(path, path) != path:
+                continue   # skill の付属のファイル。SKILL.md の行に数を添える
             shown += 1
-            rows.append("| %s | `%s` | あり | %s | %s |" % (
-                scope, name, slot("確認済み／%s" % UNREAD_STATE), slot("役割と読み込みの条件")))
+            notes = ([entry["since"]] if entry.get("since") else []) + (
+                ["付属のファイル %d 個" % attached[path]] if attached[path] else [])
+            extra = "（%s）" % "。".join(notes) if notes else ""
+            rows.append("| %s | `%s`%s | あり | %s | %s |" % (
+                scope, name, extra, slot("確認済み／%s" % UNREAD_STATE), slot("役割と読み込みの条件")))
         if not shown:
-            rows.append("| %s | `%s` | あり（比べるファイルなし） | — | — |" % (
-                scope, _display(root, entry["scope"], entry["path"])))
+            rows.append("| %s | `%s`%s | あり（比べるファイルなし） | — | — |" % (
+                scope, _display(root, entry["scope"], entry["path"]), since))
     return rows, own
 
 
@@ -251,7 +292,7 @@ def build(root, data, reasons=None, session=None, version=VERSION, debug=None, p
     版4までは、作ったときの並びのまま作る（以前のレポートの検査で、行を照合するため）。
     """
     plan, cover = data["reading_plan"], data["coverage"]
-    rows, own = _harness_rows(root, data)
+    rows, own = _harness_rows(root, data, version)
     day = (data["until"] or "")[:10] or "期間の終わりなし"
     # 版11から、記録の健康診断。版10までの骨組みには無い（data も as_version で health を無しにしてある）。
     health = data.get("health") if version >= 11 else None
@@ -298,11 +339,13 @@ def build(root, data, reasons=None, session=None, version=VERSION, debug=None, p
         slot("%s無ければ「なし」" % ("形が steering なら「仕組みにしない理由」を、既存の決まりがある型には「効かなかった理由」を書く。"
                                  if version >= 12 else "")),
         "",
-        "## 引き継がなかった案",
+        # 版13から、見出しを中身に合わせる（#41）。並ぶのは前回の未判断の案すべてで、引き継いだ案も含む。
+        "## 前回の未判断の案" if version >= 13 else "## 引き継がなかった案",
         "",
     ]
     if data["pending"]:
-        body.append("前回のレポートの未判断の案は、次の %d 件です。" % len(data["pending"]))
+        body.append(("前回のレポートの未判断の案は、次の %d 件です。引き継いだ案は、上の改善案の節にあります。"
+                     if version >= 13 else "前回のレポートの未判断の案は、次の %d 件です。") % len(data["pending"]))
         body += ["- `%s` %s" % (row["id"], row["title"]) for row in data["pending"]]
         body += ["", ("- 載せなかった案と理由：" if version >= 3 else "") + slot("上のうち、今回のレポートに載せなかったものと、その理由。すべて引き継いだなら「なし」")]
     else:

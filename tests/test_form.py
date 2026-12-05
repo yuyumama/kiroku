@@ -164,7 +164,7 @@ class FormReportTest(SkeletonBase):
 
     def test_the_check_holds_a_steering_proposal_and_an_existing_rule_to_the_form(self):
         path, text = self.new_report()
-        self.assertTrue(text.startswith("<!-- kiroku-report:12 -->"))
+        self.assertTrue(text.startswith(skeleton.MARK))   # 版12から（版13は承認の区分だけを変えた）
         self.assertNotIn("目安（", text)   # 目安を超えていなければ、骨組みは何も書かない
         done = self.check(path, self.filled(text, self.STEERING, self.OBSERVED_BODY))
         self.assertEqual(done.returncode, 1, done.stdout)
@@ -224,7 +224,7 @@ class FormReportTest(SkeletonBase):
         path, text = self.new_report()
         filled = self.filled(text, self.STEERING, self.OBSERVED_BODY)
         self.assertEqual(self.check(path, filled).returncode, 1)
-        earlier = filled.replace(skeleton.MARK, "<!-- kiroku-report:11 -->")
+        earlier = test_skeleton.earlier(filled, 11)
         done = self.check(path, earlier)
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertNotIn("案の形：", done.stdout)
@@ -247,7 +247,7 @@ class FormReportTest(SkeletonBase):
         self.assertEqual(before.returncode, 0, before.stdout)
         after = self.cli("--check-report", str(path))
         self.assertEqual(after.returncode, 0, after.stdout)
-        # 更新の後に作るレポートは版12
+        # 更新の後に作るレポートは今の版（版12以降）
         newer, made = self.new_report()
         self.assertTrue(made.startswith(skeleton.MARK))
 

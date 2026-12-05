@@ -58,6 +58,41 @@ class DiagnoseTest(ReviewSandbox):
         self.assertEqual(reasons["D2:.kiro/steering/testing.md:scripts/release.sh"],
                          "見つからない（探した場所：ルート、`.kiro/steering/`、リポジトリ内で末尾が一致するパス）")
 
+    def test_a_directory_tree_is_checked_by_the_path_from_the_top(self):
+        """#41 の4：ツリー図の行は、1行ずつではなく、図の上の行からつないだパスで確かめる（版13から）。
+
+        版12までは、各行の名前を、ルートからのパスとして1行ずつ確かめたので、作る予定のフォルダの図が、
+        行の数だけ候補になった。版12までのレポートの検査には、そのころの行（broken_v12）を使う。
+        """
+        self.write("docs/guide/intro.md", "")
+        self.write("src/app.py", "")
+        self.write(".kiro/steering/folders.md", "\n".join([
+            "作るフォルダの構成：", "", "```text", "notes/", "├── drafts/", "│   ├── ideas/", "│   └── todo.md",
+            "├── archive/", "└── README.md", "```", "",
+            "このリポジトリの構成：", "", "```", "proj/", "├── docs/", "│   └── guide/", "│       ├── intro.md",
+            "│       └── extra/", "│           └── deep.md", "└── src/", "    └── app.py", "```", "",
+            "tree の出力（ASCII）：", "", "```", ".", "|-- docs", "|   `-- guide", "`-- src",
+            "    `-- old.py", "```"]) + "\n")
+        found = self.found()
+        rows = {r["ref"]: r for r in found["broken"] if r["path"] == ".kiro/steering/folders.md"}
+        # 作る予定の図は、根の1件だけ。リポジトリの図は、根（proj/）をリポジトリ自身とみなし、無い枝の一番上だけ。
+        self.assertEqual(set(rows), {"notes/", "docs/guide/extra/", "src/old.py"})
+        self.assertEqual(rows["notes/"]["reason"],
+                         "見つからない（ツリー図の根。探した場所：ルート、`.kiro/steering/`、"
+                         "リポジトリ内の同じ名前のファイル）。この下の 5 行は、確かめていない")
+        self.assertTrue(rows["docs/guide/extra/"]["reason"].endswith("。この下の 1 行も、見つからない"),
+                        rows["docs/guide/extra/"]["reason"])
+        self.assertTrue(rows["src/old.py"]["reason"].startswith("見つからない（ツリー図。図の上の行からつないだパス。"))
+        self.assertEqual((rows["notes/"]["line"], rows["src/old.py"]["line"]), (4, 32))
+        self.assertFalse(any(r["confirmed"] for r in rows.values()))   # 候補（行を読んで決める）のまま
+        # 版12までの D2：図の行も1行ずつ。版12までのレポートの検証値は、こちらで作る（aggregate.as_version）。
+        legacy = {r["ref"] for r in found["broken_v12"] if r["path"] == ".kiro/steering/folders.md"}
+        self.assertTrue({"drafts/", "ideas/", "todo.md", "archive/", "README.md", "old.py"} <= legacy, legacy)
+        self.assertNotIn("docs/guide/extra/", legacy)
+        # 図の無い文書では、版12までと同じ行になり、控えを持たない
+        self.write(".kiro/steering/folders.md", "`missing-rule.md` を読む。\n")
+        self.assertIsNone(self.found()["broken_v12"])
+
     def test_monorepo_scripts_and_targets_in_subdirectories_are_found(self):
         """モノレポ：ルートの package.json や Makefile に無くても、サブディレクトリにあれば参照切れにしない。"""
         self.write("package.json", json.dumps({"scripts": {"lint": "npm -w frontend run lint"}}))

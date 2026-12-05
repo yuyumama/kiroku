@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 KIT = os.path.join(HERE, "..", "kit", ".kiro", "skills", "kiroku-retro", "scripts")
@@ -41,6 +42,13 @@ class Sandbox(unittest.TestCase):
     def setUp(self):
         self.root = os.path.realpath(tempfile.mkdtemp(prefix="kiroku-test-"))
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        # ホームの下の置き場（~/.agents/skills/、KIRO_HOME の無いときの ~/.kiro/）を、試す人の環境から切り離す。
+        # 子のプロセス（record.py、aggregate.py）にも渡る。git の名前とメールアドレスは、リポジトリの設定に入れる。
+        self.user_home = os.path.realpath(tempfile.mkdtemp(prefix="kiroku-user-"))
+        self.addCleanup(shutil.rmtree, self.user_home, ignore_errors=True)
+        isolated = patch.dict(os.environ, {"HOME": self.user_home})
+        isolated.start()
+        self.addCleanup(isolated.stop)
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.email", "test@example.com")
         self.git("config", "user.name", "test")
@@ -324,7 +332,8 @@ class PromptTest(Sandbox):
         self.assertEqual((done.returncode, done.stdout), (0, ""))
         event = self.events()[0]
         self.assertEqual(event["type"], "prompt")
-        self.assertEqual(set(event), {"type", "ts", "session_id", "v"})
+        # kit は、記録を書いた kiroku のスクリプトの指紋（版13から。#39 の5）。発話の中身ではない
+        self.assertEqual(set(event), {"type", "ts", "session_id", "v", "kit"})
         self.assertNotIn("abcdef123456", json.dumps(event))
 
     def test_retro_command_and_empty_prompt_are_not_recorded(self):

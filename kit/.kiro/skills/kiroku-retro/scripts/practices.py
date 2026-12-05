@@ -22,6 +22,7 @@ import re
 import subprocess
 from pathlib import Path
 
+import diagnose
 import harness
 import ledger
 
@@ -214,10 +215,14 @@ class Facts:
         written = self.sensors.get("after_writes")
         # テストの結果を1件も取り込めていない期間は、書き込みの後のテストの数を兆しにしない
         # （0件は、確かめていないことではなく、記録の欠けによる。記録の健康診断）。
-        blind = ((self.data.get("health") or {}).get("tests") or {}).get("blind")
+        health = self.data.get("health") or {}
+        blind = (health.get("tests") or {}).get("blind")
         if written and written.get("turns") and written.get("tested", 0) < written["turns"] and not blind:
-            out.append("書き込みのあったターン %d 件のうち、最後の書き込みの後にテストを実行したもの %d 件"
-                       % (written["turns"], written["tested"]))
+            # 版13から、テストの実行に数えなかったもの（裏で起動したテスト、文面だけで一致したコマンド）を添える（#39 の2）
+            left = diagnose.uncounted(health) if health.get("tests") else ""
+            out.append("書き込みのあったターン %d 件のうち、最後の書き込みの後にテストを実行したもの %d 件%s"
+                       % (written["turns"], written["tested"], "（テストの実行に数えていないもの：%s）" % left
+                          if left else ""))
         return out
 
 
@@ -412,16 +417,15 @@ def check_g3(facts, done):
 
 
 def _skills(facts):
-    home = os.environ.get("KIRO_HOME") or os.path.join(os.path.expanduser("~"), ".kiro")
+    """kiroku 以外の skill の SKILL.md（表示の形）。.kiro/skills/、~/.kiro/skills/ と、Kiro CLI 3.7.1 以降が読む
+    .agents/skills/、~/.agents/skills/（#42）。表示の形にできない場所のものは数えない。"""
     names = []
     for entry in facts.data.get("harness") or []:
         if not entry.get("path", "").replace("\\", "/").endswith("/skills"):
             continue
-        base, prefix = (Path(facts.root), "") if entry.get("scope") == "project" else (Path(home), "~/.kiro/")
         for path in entry.get("files") or []:
-            try:
-                name = prefix + Path(path).relative_to(base).as_posix()
-            except ValueError:
+            name = harness.display(facts.root, entry.get("scope"), path)
+            if os.path.isabs(name):
                 continue
             if name.endswith("/SKILL.md") and not name.startswith(OWN_SKILL):
                 names.append(name)

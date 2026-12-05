@@ -21,7 +21,7 @@ import notes
 import prompts
 import reads
 import skeleton
-from ledger import HEADING as PROPOSAL_HEADING
+from ledger import HEADING as PROPOSAL_HEADING, TARGET
 from record import mask
 
 HEADING = skeleton.QUESTION_HEADING
@@ -191,14 +191,51 @@ def validate(root, text, known, limit):
     return errors, notices
 
 
+def consent(text):
+    """許可の案（対象の型が `approval:…`）に、利用者の答えがあるか（版13から）。不一致の一覧を返す。
+
+    許可の候補は、利用者が「自動で通してよい」と答えたときだけ案にする（SKILL.md 手順6）。未回答のまま、
+    見立てで案にしない（#40）。答えの中身は判定しない（語で分類しない）。手がかりにその `approval:…` を
+    書いた質問があり、回答が「未回答」でなく、答えの出どころ（引用（回答））が書かれていることを確かめる。
+    引用が利用者の発話に実在するかは、validate が確かめる。
+    """
+    body = section(text)
+    answered = set()
+    for question in parse(body) if body is not None else []:
+        fields = question["fields"]
+        answer = fields.get("回答") or ""
+        if answer and not answer.startswith(UNANSWERED) and fields.get("引用（回答）"):
+            answered |= set(re.findall(r"`(approval:[^`]+)`", fields.get("手がかり") or ""))
+    errors, number = [], None
+    for line in text.splitlines():
+        heading = PROPOSAL_HEADING.match(line)
+        if heading:
+            number = heading.group(1)
+            continue
+        if line.startswith("#"):
+            number = None
+            continue
+        target = TARGET.search(line) if number else None
+        name = target.group(1).strip() if target else ""
+        if name.startswith("approval:") and name not in answered:
+            errors.append("%s：許可の案（対象の型 `%s`）には、利用者が答えた質問（手がかりに `%s`、回答と"
+                          "引用（回答））が要ります。未回答や「わからない」なら、案にせず様子見に書きます。"
+                          % (number, name, name))
+    return errors
+
+
 def previous(root, before=None):
     """書き終えたレポートの「利用者に確かめたこと」。新しいレポートが先。
 
     before を渡すと、その名前より前のレポートだけを読む（検査するレポート自身と、その後のものを除く）。
+    unanswered は、回答が「未回答」のもの（「後で」なども、SKILL.md の手順5で「未回答」と書く）。
+    key は、同じ問いを見分ける組（手がかりにバッククォートで書いた値。無ければ問いの文）。
     """
     directory = os.path.join(root, ".kiro", "kiroku", "data", "reports")
     try:
-        names = sorted((n for n in os.listdir(directory) if n.endswith(".md")), reverse=True)
+        # 名前（拡張子を除く）で並べる。拡張子を含めると、同じ秒の `-2` が、元の名前より古い側に並ぶ。
+        # 答えの無かった質問（unanswered）は、新しい回の答えで閉じるので、並びの誤りが数を変える（#41）。
+        names = sorted((n for n in os.listdir(directory) if n.endswith(".md")), key=lambda n: n[:-3], reverse=True)
     except OSError:
         return []
     rows = []
@@ -215,7 +252,35 @@ def previous(root, before=None):
         body = section(text)
         for question in parse(body) if body is not None else []:
             fields = question["fields"]
+            answer = fields.get("回答") or "記載なし"
+            clues = tuple(sorted(set(re.findall(r"`([^`]+)`", fields.get("手がかり") or ""))))
             rows.append({"id": "%s#%s" % (name[:-3], question["number"]), "report": name[:-3],
                          "number": question["number"], "title": question["title"],
-                         "answer": fields.get("回答") or "記載なし", "reflected": fields.get("反映") or "記載なし"})
+                         "answer": answer, "reflected": fields.get("反映") or "記載なし",
+                         "unanswered": answer.startswith(UNANSWERED), "key": list(clues or (question["title"],))})
     return rows
+
+
+def unanswered(rows, limit):
+    """答えの無かった質問（#41）。同じ問い（key）は、いちばん新しいものだけを出す。新しいレポートが先。
+
+    設計（docs/retro/questions-and-debug-design.md の 4.6）は「未回答の質問は、今回も当てはまるなら、もう一度
+    聞いてよい」とする。いちばん新しい回に答えがあった問いは出さない（「前回までの回答」に出る）。
+    asked は、最後に答えがあった回より後に、答えが無いまま聞いたレポートの数。limit（設定の question_reask_max）
+    に達した問いは、聞き直さない（reask が偽）。limit が None なら、上限なし。
+    """
+    latest, reports, closed = {}, {}, set()
+    for row in rows:
+        key = tuple(row["key"])
+        if key in closed:
+            continue
+        if not row["unanswered"]:
+            closed.add(key)
+            continue
+        latest.setdefault(key, row)
+        reports.setdefault(key, set()).add(row["report"])
+    found = []
+    for key, row in latest.items():
+        asked = len(reports[key])
+        found.append(dict(row, asked=asked, reask=limit is None or asked < limit))
+    return found

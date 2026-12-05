@@ -82,7 +82,8 @@ def harness_texts(root, files):
             found.append((name, Path(root) / name, "steering", "project"))
         elif name.split("/")[-1] == "AGENTS.md":
             found.append((name, Path(root) / name, "agents_md", "project"))
-        elif name.startswith(".kiro/skills/") and name.endswith("/SKILL.md"):
+        elif name.startswith((".kiro/skills/", ".agents/skills/")) and name.endswith("/SKILL.md"):
+            # .agents/skills/ は Kiro CLI 3.7.1 以降が読む skill の置き場（版13から。#42）
             found.append((name, Path(root) / name, "skill", "project"))
         elif re.fullmatch(r"\.kiro/hooks/[^/]+\.json", name):
             found.append((name, Path(root) / name, "hooks", "project"))
@@ -400,18 +401,22 @@ LINE_TEXT_CHARS = 100   # 候補に添える行の文面の長さ（文字数）
 
 
 def _scan(text):
-    """文書を行ごとに読み、(コードとして書かれた部分, 書き方から参照と決まるもの) を返す。
+    """文書を行ごとに読み、(コードとして書かれた部分, 書き方から参照と決まるもの, ツリー図) を返す。
 
     コード：[(行番号, 中身, 行の文面)]。インラインのコードと、コードブロックの各行。
     参照：[(行番号, 種類, 参照先, 行の文面)]。種類は file・folder（Kiro のファイル参照 #[[file:…]]）か
     link（Markdown のリンク）。コードの中に書かれたものは、記法の説明や例なので、参照として数えない。
+    ツリー図：コードブロックの中の構成図（_trees）。版13から、行ごとではなく、図の上の行からつないだパスで確かめる。
     """
-    spans, refs, fenced = [], [], False
+    spans, refs, trees, fenced, block = [], [], [], False, []
     for number, line in enumerate(text.splitlines(), 1):
         if line.lstrip().startswith("```"):
-            fenced = not fenced
+            if fenced:
+                trees += _trees(block)
+            fenced, block = not fenced, []
             continue
         if fenced:
+            block.append((number, line))
             if line.strip():
                 spans.append((number, line.strip(), line.strip()))
             continue
@@ -420,7 +425,114 @@ def _scan(text):
         prose = INLINE_CODE.sub(" ", line)
         refs += [(number, m.group(1), m.group(2).strip(), line.strip()) for m in FILE_REFERENCE.finditer(prose)]
         refs += [(number, "link", m.group(1), line.strip()) for m in MARKDOWN_LINK.finditer(prose)]
-    return spans, refs
+    if fenced:
+        trees += _trees(block)   # 閉じていないコードブロック
+    return spans, refs, trees
+
+
+# ツリー図の行（版13から。#41）。行の頭の罫線の位置で深さを決める。罫線は、tree の UTF-8 の ├── └──（縦線 │ の
+# 後ろは NBSP と空白）と ASCII の |-- `--（tree の color.c で確認。2026-12）、Windows の tree /A の +--- \---。
+# 似た実装の tree2dir（github.com/solancer/tree2dir）は、│ の数と空白の幅で深さを数え、ASCII の罫線は読まない。
+# ここでは、罫線の位置（列）を比べ、上の行のうち、より浅い位置にある最も近い行を親にする（スタック）。
+TREE_LINE = re.compile(r"^([\s│|\u00a0]*?)((?:├|└)─+|[|`+\\]-{2,})[ \t\u00a0]*(.*)$")
+
+
+def _tree_name(text):
+    """ツリー図の行の名前。最初の語（後ろの説明や注記は除く）。名前と読めないもの（[id]、…）は None。"""
+    words = (text or "").split()
+    token = words[0].rstrip(":：,，、") if words else ""
+    if not token or token in ("...", "…", "⋮") or "://" in token or any(c in NOT_PATH_CHARS for c in token) \
+            or ".." in token.strip("/").split("/"):
+        return None
+    return token
+
+
+def _trees(block):
+    """コードブロックの行から、ツリー図を読む。[{"root", "entries", "lines"}]。
+
+    root：図のすぐ上の、罫線の無い1語の行（tree の出力の1行目、`notes/` など）。(行番号, 名前, 行) か None。
+    entries：[(行番号, 根からの名前の並び, 行)]。名前と読めない段は None。lines：図に使った行の番号。
+    """
+    trees, current, previous = [], None, None
+    for number, line in block:
+        found = TREE_LINE.match(line)
+        if not found or not found.group(3).strip():
+            stripped = line.strip()
+            if current is not None and stripped and set(stripped) <= set("│|"):
+                current["lines"].add(number)   # 縦線だけの行。図の続き
+                continue
+            if current is not None:
+                trees.append(current)
+                current = None
+            previous = (number, line) if stripped else None
+            continue
+        if current is None:
+            current = {"root": None, "entries": [], "lines": set(), "stack": []}
+            words = previous[1].split() if previous else []
+            if len(words) == 1 and _tree_name(words[0]):
+                current["root"] = (previous[0], _tree_name(words[0]), previous[1].strip())
+                current["lines"].add(previous[0])
+        column, stack = len(found.group(1)), current["stack"]
+        while stack and stack[-1][0] >= column:
+            stack.pop()
+        name = _tree_name(found.group(3))
+        current["entries"].append((number, [segment for _, segment in stack] + [name], line.strip()))
+        current["lines"].add(number)
+        stack.append((column, name))
+        previous = None
+    if current is not None:
+        trees.append(current)
+    for tree in trees:
+        del tree["stack"]
+    return trees
+
+
+def _tree_problems(root, tree, bases, cache):
+    """ツリー図のうち、見つからないもの。[(参照, 理由, 行番号, 行)]。
+
+    図の名前は、上の行からつないだパスで確かめる。無いところは一番上だけを出し、その下の行の数を添える
+    （作る予定のフォルダの図が、行の数だけ候補にならないように）。根が無く、図の1段目がルートか文書の
+    フォルダにあるときは、根はリポジトリ自身の名前とみなす。名前と読めない段（[id] など）の下は確かめない。
+    """
+    _, (index, _) = _context(root, cache)
+    roots = [Path(root)] + [Path(b) for b in bases if Path(b) != Path(root)]
+
+    def at_base(relative):
+        return any((base / relative).exists() for base in roots)
+
+    def found(relative):
+        return at_base(relative) or _elsewhere(relative, index) or _ignored(root, relative)
+
+    entries, prefix = tree["entries"], ""
+    if tree["root"] is not None:
+        number, name, line = tree["root"]
+        base = name.strip("/")
+        if base not in ("", "."):
+            tops = [segments[0].strip("/") for _, segments, _ in entries if len(segments) == 1 and segments[0]]
+            if at_base(base) or (not any(at_base(top) for top in tops) and found(base)):
+                prefix = base
+            elif not any(at_base(top) for top in tops):
+                below = len(entries)
+                return [(name, "見つからない（ツリー図の根。探した場所：%s）%s" % (
+                    _places(root, roots, name), "。この下の %d 行は、確かめていない" % below if below else ""),
+                    number, line)]
+    problems, missing = [], {}
+    for number, segments, line in entries:
+        if any(segment is None for segment in segments):
+            continue
+        parts = tuple(segment.strip("/") for segment in segments)
+        ancestor = next((parts[:depth] for depth in range(1, len(parts)) if parts[:depth] in missing), None)
+        if ancestor is not None:
+            problems[missing[ancestor]][3] += 1
+            continue
+        relative = "/".join(((prefix,) if prefix else ()) + parts)
+        if found(relative):
+            continue
+        missing[parts] = len(problems)
+        problems.append([relative + ("/" if segments[-1].endswith("/") else ""), number, line, 0])
+    return [(ref, "見つからない（ツリー図。図の上の行からつないだパス。探した場所：%s）%s" % (
+        _places(root, roots, ref), "。この下の %d 行も、見つからない" % below if below else ""), number, line)
+        for ref, number, line, below in problems]
 
 
 def _link_target(target):
@@ -504,7 +616,12 @@ def _json_commands(path, kind):
 
 
 def broken_refs(root, texts, files=None):
-    """D2：決まりに書かれた参照のうち、参照先が見つからないもの。
+    """D2（版13から）。_broken の今の行。"""
+    return _broken(root, texts, files)[0]
+
+
+def _broken(root, texts, files=None):
+    """D2：決まりに書かれた参照のうち、参照先が見つからないもの。(今の行, 版12までの行) を返す。
 
     confirmed が真（断定）：Kiro やツールが機械的に読む書き方。Kiro のファイル参照（#[[file:…]]、
     #[[folder:…]]）、Markdown のリンク、hook のコマンド、エージェント定義の resources と許可するコマンド。
@@ -512,18 +629,21 @@ def broken_refs(root, texts, files=None):
     参照なのか、例・使わない手順・これから作る場所なのかは、文脈を読まないと決まらない。
     行の文面を添えて出し、振り返りのエージェントが読んで決める。
     ユーザー共通の steering は、Kiro のファイル参照だけを見る（基準が ~/.kiro/steering/ と決まっているため）。
+    版13から、コードブロックの中のツリー図は、行ごとに確かめず、図の上の行からつないだパスで確かめる（#41。
+    _tree_problems）。版12までのレポートの検査には、そのころの行（ツリー図も行ごと）を使う（aggregate.as_version）。
     """
-    found, cache, seen = [], {} if files is None else {"files": files}, set()
+    current, legacy, cache = [], [], {} if files is None else {"files": files}
+    seen = (set(), set())
 
-    def add(shown, ref, reason, confirmed, number=None, line=None):
+    def add(shown, ref, reason, confirmed, number=None, line=None, where=(True, True)):
         key = "D2:%s:%s" % (shown, ref)
-        if key in seen:
-            return
-        seen.add(key)
         row = {"key": key, "path": shown, "ref": mask(ref), "reason": reason, "confirmed": confirmed}
         if number is not None:
             row.update(line=number, text=mask(_around(line, ref)))
-        found.append(row)
+        for wanted, rows, keys in zip(where, (current, legacy), seen):
+            if wanted and key not in keys:
+                keys.add(key)
+                rows.append(dict(row))
 
     for shown, path, kind, scope in texts:
         if kind in ("hooks", "agent"):
@@ -532,7 +652,7 @@ def broken_refs(root, texts, files=None):
                     for ref, reason in broken_references(root, command, [], cache, "参照先が無い", strict=True):
                         add(shown, ref, reason, True)
             continue
-        spans, refs = _scan(_read(path) or "")
+        spans, refs, trees = _scan(_read(path) or "")
         for number, how, target, line in refs:
             if scope == "project" or how != "link":
                 problem = _explicit(root, path, kind, scope, how, target)
@@ -540,10 +660,14 @@ def broken_refs(root, texts, files=None):
                     add(shown, problem[0], problem[1], True, number, line)
         if scope != "project":
             continue   # ユーザー共通の文書の中のコードは、どのリポジトリを指すか決まらない
+        drawn = {number for tree in trees for number in tree["lines"]}
         for number, span, line in spans:
             for ref, reason in broken_references(root, span, [path.parent], cache):
-                add(shown, ref, reason, False, number, line)
-    return found
+                add(shown, ref, reason, False, number, line, where=(number not in drawn, True))
+        for tree in trees:
+            for ref, reason, number, line in _tree_problems(root, tree, [path.parent], cache):
+                add(shown, ref, reason, False, number, line, where=(True, False))
+    return current, legacy
 
 
 def _normalize(line):
@@ -644,8 +768,18 @@ def diagnose(root, config, hooks_by_name):
     """D1〜D3 と D5。ファイルだけから決まる。"""
     files = harness.repo_files(root)
     texts = harness_texts(root, files)
-    return {"unloaded": unloaded_steering(texts, files), "broken": broken_refs(root, texts, files),
-            "duplicates": duplicates(texts), "sensors": sensors(root, files, config, hooks_by_name)}
+    broken, broken_v12 = _broken(root, texts, files)
+    found = duplicates(texts)
+    # 版12までは、.agents/skills/ の SKILL.md を診断しなかった（版13から。#42）。そのころの範囲で、もう一度決める。
+    before = [text for text in texts if not text[0].startswith(".agents/")]
+    found_v12 = duplicates(before) if len(before) != len(texts) else found
+    if len(before) != len(texts):
+        broken_v12 = _broken(root, before, files)[1]
+    # broken_v12、duplicates_v12：版12までのレポートの検査に使う D2（ツリー図も行ごと）と D3 の行。今と同じなら持たない。
+    return {"unloaded": unloaded_steering(texts, files), "broken": broken,
+            "broken_v12": None if broken_v12 == broken else broken_v12,
+            "duplicates": found, "duplicates_v12": None if found_v12 == found else found_v12,
+            "sensors": sensors(root, files, config, hooks_by_name)}
 
 
 def burden(data):
@@ -687,10 +821,23 @@ HEALTH_INTRO = ("次は、スクリプトが記録から数えた、記録の欠
 
 
 def health_problems(health):
-    """記録の健康診断で見つかった欠け（ふだんの言葉の短い句）。無ければ空。"""
+    """記録の健康診断で見つかった欠け（ふだんの言葉の短い句）。無ければ空。
+
+    版13から、結果を取り込めなかったテストの実行が1件でもあれば、取り込めた数を書く（#39 の1）。しきい値は
+    置かない。1件でも取り込めると欠けが無いように読めた（版12までの値には、この内訳が無い）。
+    「テストの実行」は、内訳と期間の表（検証値の test_runs）と同じく、裏で起動したテストを含まない。
+    裏で起動したテストは、結果を読まないので、別に書く。
+    """
+    tests = health["tests"]
     found = []
-    if health["tests"]["blind"]:
+    if tests["blind"]:
         found.append("テストの結果を1件も取り込めていない")
+    else:
+        if tests.get("runs"):
+            found.append("テストの結果を取り込めたのは、テストの実行 %d 件のうち %d 件" % (
+                tests["taken"] + tests["runs"], tests["taken"]))
+        if tests.get("background"):
+            found.append("裏で起動したテスト %d 件の結果を読んでいない" % tests["background"])
     if health["outside"]["files"]:
         found.append("リポジトリの外のファイルへの書き込み（%d ファイル）を記録していない" % health["outside"]["files"])
     return found
@@ -707,9 +854,7 @@ def health_lines(health):
     """記録の健康診断の行。骨組みと集約の表示で同じ文面を使う。同じ記録からは、いつも同じ文面になる。"""
     tests, outside = health["tests"], health["outside"]
     total = tests["taken"] + tests["unknown"]
-    reasons = "、".join("`%s` %d 件" % (reason, count) for reason, count in tests["reasons"][:2])
-    if len(tests["reasons"]) > 2:
-        reasons += "、ほか %d 件" % sum(count for _, count in tests["reasons"][2:])
+    reasons = _reasons(tests["reasons"])
     # ワークツリーで動いたテストを取り込めたときだけ添える（無いときの文面は、版11のときと同じ）。
     in_trees = "（うち、ワークツリーで動いたもの %d 件）" % tests["taken_in_worktrees"] \
         if tests.get("taken_in_worktrees") else ""
@@ -719,10 +864,31 @@ def health_lines(health):
         out = ["- テストの結果：テストの記録設定に当たる実行は、この期間にありません。"]
     elif not tests["unknown"]:
         out = ["- テストの結果：テストの記録設定に当たる実行 %d 件。すべて結果を取り込めました%s。" % (total, in_trees)]
-    else:
+    elif "runs" not in tests:   # 版12までの値（as_version）。そのころの文面で書く
         out = ["- テストの結果：テストの記録設定に当たる実行 %d 件のうち、結果を取り込めたもの %d 件%s、結果不明 %d 件"
                "（多い理由：%s）。結果不明には、テストの名前に触れただけのコマンドも入ります。" % (
                    total, tests["taken"], in_trees, tests["unknown"], reasons)]
+    else:
+        # 版13から、結果不明を、テストの実行、裏で起動したもの、文面だけで一致したものに分ける（#39 の7）。
+        kinds = []
+        if tests["runs"]:
+            kinds.append("テストの実行 %d 件（多い理由：%s）" % (tests["runs"], _reasons(tests["run_reasons"])))
+        if tests["background"]:
+            kinds.append("裏で起動したテスト %d 件（終わる前に記録したので、結果を読んでいない）" % tests["background"])
+        if tests["mentions"]:
+            kinds.append("文面だけで一致したコマンド %d 件（テストの名前に触れただけのものを含む）" % tests["mentions"])
+        out = ["- テストの結果：テストの記録設定に当たる実行 %d 件のうち、結果を取り込めたもの %d 件%s、結果不明 %d 件。"
+               "結果不明の内訳は、%s。" % (total, tests["taken"], in_trees, tests["unknown"], "、".join(kinds))]
+        stale = dict(tests["run_reasons"]).get("report_stale")
+        if stale:
+            out.append("  - 結果不明のテストの実行のうち %d 件は `report_stale`（実行の前後で、テストの結果のファイルが"
+                       "変わらなかった）です。テストが結果のファイル（JUnit）を書いていないか、書く場所が設定の `report` と"
+                       "違う可能性があります（未確認）。確かめ方：そのコマンドを Kiro から1回動かし、"
+                       "`aggregate.py --section summary` の「テスト結果の記録不足」に、その実行が出ないかを見ます"
+                       "（`doctor.py --command` が見るのは、kiroku の設定とフックの定義だけです）。" % stale)
+        if tests["background"]:
+            out.append("  - 裏で起動したテスト（`run_in_background` や、末尾の `&`）は、終わる前に記録されるので、"
+                       "結果を読みません。結果を記録したいときは、テストを裏に回さずに動かします。")
     if tests["blind"]:
         out.append("  - この期間は、テストの結果を1件も取り込めていません。テストの失敗の型と、書き込みの後のテストの数"
                    "（`D5`）は、この期間の根拠になりません。テストを、Kiro を起動したフォルダの外（ワークツリーなど）で"
@@ -735,11 +901,40 @@ def health_lines(health):
                    % (outside["files"], outside["sessions"], trees))
     else:
         out.append("- リポジトリの外のファイルへの書き込み：なし。")
+    if outside.get("temp_files"):   # 版13から（#39 の6）。無いときは出さない
+        out.append("- 一時フォルダへの書き込み：%d ファイル。作業用のファイルとみなし、記録の欠けに数えていません。"
+                   % outside["temp_files"])
     trees = health.get("worktrees") or {}
     if trees.get("files"):   # 記録したワークツリーの書き込みがあるときだけ（無いときの文面は、版11のときと同じ）
         out.append("- ワークツリーの中の書き込み：%d ファイル（ワークツリー %d 個）。主のフォルダの書き込みと同じく"
                    "記録しています。" % (trees["files"], trees["worktrees"]))
+    kits = health.get("kits") or {}
+    if kits.get("versions", 0) > 1:   # 版13から（#39 の5）。1つの版だけなら出さない
+        newest = "`%s`" % kits["newest"] if kits["newest"] else "（版の印の無い版）"
+        out.append("- 記録した kiroku の版：この期間の記録を書いた kiroku の版は %d 個です%s。いちばん新しい版 %s の"
+                   "最初の記録は %s です。更新の後の記録だけで確かめるときは、`aggregate.py --since %s` で期間を区切ります。"
+                   % (kits["versions"], "（版の印の無い、印を入れる前の版の記録 %d 件を含む）" % kits["unmarked"]
+                      if kits["unmarked"] else "", newest, kits["since"], kits["since"]))
     return out
+
+
+def _reasons(rows):
+    """多い理由の上位2つと、ほかの件数。"""
+    shown = "、".join("`%s` %d 件" % (reason, count) for reason, count in rows[:2])
+    if len(rows) > 2:
+        shown += "、ほか %d 件" % sum(count for _, count in rows[2:])
+    return shown
+
+
+def uncounted(health):
+    """テストの実行に数えなかったもの（裏で起動したテストと、文面だけで一致したコマンド）の句。無ければ空。"""
+    tests = health["tests"]
+    shown = []
+    if tests.get("background"):
+        shown.append("裏で起動したテスト %d 件" % tests["background"])
+    if tests.get("mentions"):
+        shown.append("文面だけで一致したコマンド %d 件（実行か、名前への言及かは未確認）" % tests["mentions"])
+    return "、".join(shown)
 
 
 ONE_OFF_KINDS = ("tool:", "timeout:")   # D6 で、1回だけのものを1行にまとめる種類（版11から）
@@ -795,6 +990,9 @@ def lines(found, rows, cap=None, health=None, fold=False):
     else:
         written = ("記録から：書き込みのあったターン %d 件のうち、最後の書き込みの後に同じターンでテスト実行の記録が"
                    "あるもの %d 件（テストで確かめる必要の無い書き込みも含む）。" % (after["turns"], after["tested"]))
+    if after is not None and health and not health["tests"]["blind"] and uncounted(health):
+        # 版13から、テストの実行に数えなかったものの数を添える（#39 の2）。版12までの値には、この内訳が無い
+        written += "テストの実行に数えていないもの（この期間）：%s。" % uncounted(health)
     if after is not None and health and health["outside"]["files"]:
         written += "リポジトリの外のファイルへの書き込み（%d ファイル）は、数えていない。" % health["outside"]["files"]
     out += ["- `D5`：事後の検査。テストの記録設定 %d 件。hook（kiroku 自身のものを除く）：%s。pre-commit：%s。"

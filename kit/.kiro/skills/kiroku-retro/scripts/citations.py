@@ -11,6 +11,7 @@ import os
 import re
 
 import excerpt
+import harness
 import notes
 import practices
 import prompts
@@ -57,11 +58,18 @@ def _in_session(root, session, index, quote, role, cache):
 
 
 def resolve(root, name):
-    """引用されたパスを実際のファイルにする。リポジトリと Kiro のユーザー設定の外は読まない。"""
+    """引用されたパスを実際のファイルにする。リポジトリと Kiro のユーザー設定の外は読まない。
+
+    ユーザー共通は ~/.kiro（KIRO_HOME）の下と、Kiro CLI 3.7.1 以降が skill を読む ~/.agents/skills/ の下（#42）。
+    ~/.agents は Kiro 以外の道具も使う場所なので、skills/ の下だけを読む。
+    """
     home = os.environ.get("KIRO_HOME") or os.path.join(os.path.expanduser("~"), ".kiro")
     name = name.strip()
     if name.startswith("~/.kiro/"):
         base, path = home, os.path.join(home, name[len("~/.kiro/"):])
+    elif name.startswith("~/.agents/skills/"):
+        base = os.path.join(harness.agents_home(), "skills")
+        path = os.path.join(base, name[len("~/.agents/skills/"):])
     else:
         base, path = root, name if os.path.isabs(name) else os.path.join(root, name)
     real, base = os.path.realpath(path), os.path.realpath(base)
@@ -73,7 +81,7 @@ def resolve(root, name):
 def _in_file(root, name, quote):
     path = resolve(root, name)
     if path is None:
-        return "ファイル `%s` が無いか、リポジトリと ~/.kiro の外にある" % name
+        return "ファイル `%s` が無いか、リポジトリと ~/.kiro（~/.agents/skills）の外にある" % name
     needle = notes.fold(quote)
     if len(needle) < notes.MIN_QUOTE_CHARS:
         return "引用が短すぎる（空白を除いて %d 文字以上）" % notes.MIN_QUOTE_CHARS

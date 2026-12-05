@@ -69,9 +69,19 @@ def inspect(root, command):
         errors.append('取り込む JUnit レポートの場所と形式を設定してください。')
     errors += hook_problems(root)
     notes = []
-    if how == 'text':
+    patterns = (entry.get('match'),) if entry is not None else ()
+    if entry is not None and commands.background_test(command, patterns):
+        # 版13から（#39 の4）。末尾の & で裏に回したテストは、終わる前に記録されるので、結果を読まない
+        notes.append('末尾の `&` で裏に回したテストです。シェルが返った時点ではテストが終わっていないので、結果は読みません'
+                     '（`background_not_finished`）。結果を記録したいときは、裏に回さずに動かしてください。')
+    elif how == 'text' and commands.runs_test(command, patterns):
+        notes.append('記録では、コマンドの文面での一致になります（パイプ、前置き、ランナーなど）。集約は、前置きや `uv run` などの'
+                     'ランナーを外した起動先で照合し直し、テストの実行に数えます。結果を取り込むのは、実行の前後で JUnit '
+                     'レポートが変わったときだけです。')
+    elif how == 'text':
         notes.append('起動先では照合できず、コマンドの文面で一致しました（パイプ、前置き、展開など）。'
-                     '結果を取り込むのは、実行の前後で JUnit レポートが変わったときだけです。')
+                     '結果を取り込むのは、実行の前後で JUnit レポートが変わったときだけです。結果を取り込めないと、'
+                     'テストの実行には数えません（実行か、テストの名前への言及かを決められないため）。')
     return {'ok': not errors, 'command': mask(command), 'matched': entry, 'matched_by': how,
             'errors': errors, 'notes': notes,
             'verification': '設定と記録フックの定義の一致だけを確認します。フックが実際に発火するか、'

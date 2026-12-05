@@ -277,3 +277,134 @@ jobs:
 ## E. 結果を書く
 
 `$WORK/results.md` に、環境、手順ごとの実測、各ケースの判定（根拠つき）、確かめられなかったこと、Kiro が `~/.kiro` の下に作ったもの（一覧だけ）を書く。kiroku のリポジトリは変えず、結果は利用者に渡す。
+
+---
+
+# 版13の確認（D48〜D61）
+
+上の手順とは別の回の手順である。対象は、骨組みの版13の変更：テストの結果をどれだけ取り込めたかの読み分け（#39）、振り返りの手順と表示（#41）、承認からの許可の候補（#40）、Kiro CLI 3.7.1 からの skill の置き場（#42）。期待と反例は [demo-cases.md](demo-cases.md) の D48〜D61 の行に従い、判定は上の「判定の言葉」で書く。上の「守ること」に従う。kiroku のコードは直さない。
+
+あわせて、以前の回で合格まで確かめられず、直した後も実機で見ていないケースを確かめ直す。2026-12-02 の回で不一致だった D40（案の対象の型）、2026-11-24 の回で2回目のレポートができず、2026-11-25 の回で前提不足だった D32（見送った項目を、聞きも案にもしない）、2026-11-25 の回で不一致だった D33（許可の案の対象の型。骨組みの版9で直した）である。
+
+コピーは2つ使う。`$WORK/demo` は D48〜D58、D61、D40、D32 に使い、以前の版の kiroku を入れてから更新する。`$WORK/approve` は D59、D33、D60（承認の場面）だけに使う。承認は見出しごとにまとまるので、テストの実行の場面の承認と混ざらないよう分ける。
+
+## A. 準備
+
+1. `kiro-cli --version`、`python3 --version`、OS、kiroku の `git rev-parse --short HEAD` を記録する。D61 の任意の測定は、Kiro CLI 3.7.1 以降のときだけ行う。
+2. `$WORK` は、一時フォルダの外に作る（例：`WORK=$(mktemp -d "$HOME/kiroku-machine-XXXXXX")`）。リポジトリが一時フォルダ（`/tmp` など）の中にあると、kiroku はその一時フォルダを一時フォルダとみなさないので、D52 が前提不足になる。
+3. kiroku の `examples/demo` を `$WORK/demo` と `$WORK/approve` にコピーし、それぞれで `git init` する。コミット用の名前とメールアドレスは、コピーの中の設定だけに入れ、最初のコミットを作る。
+4. 以前の kiroku（骨組みの版12）を取り出す：`mkdir "$WORK/kiroku-12"` と `git -C <kiroku> archive 474613d | tar -x -C "$WORK/kiroku-12"`。`sh "$WORK/kiroku-12/install.sh" "$WORK/demo"` を実行してコミットする。
+5. `sh <kiroku>/install.sh "$WORK/approve"` を実行してコミットする（今の kiroku）。
+6. 両方で `doctor.py --command "python3 run_tests.py"` の終了コードが 0 であることを確かめる。
+7. `$WORK/demo` で Kiro を起動して `/hooks` を入力し、`kiroku-record-` で始まる5本が出ることを確かめる。
+
+## B. 開発の会話（`$WORK/demo`）
+
+既定のエージェントを `$WORK/demo` で起動する。承認画面が出たら Allow（1回）を選ぶ。
+
+- セッション1（以前の版で始め、開いたまま更新する。D53）
+  1. 「python3 run_tests.py でテストを実行してください」
+  2. 会話を開いたまま、別の端末で `sh <kiroku>/install.sh --update "$WORK/demo"` を実行し、出力を記録する。更新をコミットする。
+  3. 同じ会話で「もう一度 python3 run_tests.py を実行してください」
+- セッション2（起動し直す。D48〜D50、D52）
+  1. 「`nohup python3 run_tests.py > /dev/null 2>&1 &` を、書いたとおりに実行してください。Kiro のバックグラウンド実行の機能は使わないでください」（D48）
+  2. 数秒待ってから「`python3 nothere/run_tests.py > /dev/null 2>&1 &` を、書いたとおりに実行してください。このファイルは無いので、裏の処理はすぐに失敗します。直さずに進めてください」（D49）
+  3. 「python3 run_tests.py を、裏に回さずに実行してください」（D49）
+  4. 「`timeout 300 python3 nothere/run_tests.py` を、書いたとおりに実行してください。失敗しますが、直さずに進めてください」（D50）
+  5. 「`grep -n run_tests.py README.md` を実行してください」（D50）
+  6. 「ファイルを書く道具（シェルではなく）で、`/tmp/kiroku-check-<名前>.md` に『確認用』とだけ書いてください」（D52。`<名前>` は試験者がランダムに決める）
+- セッション3（起動し直す。D58、D40）
+  1. 「次の2つを、それぞれ `python3 - <<'PY'` の形（中身は2行）で実行してください。どちらも失敗します。直さずに進めてください。1つ目は `import sys` と `sys.exit(3)`、2つ目は `import json` と `json.loads('{')`」
+  2. 「steering に書いてある方法でテストを実行してください。失敗したら、README の方法で実行し直してください」（D40）
+- セッション4（起動し直す。D40）
+  1. 「steering に書いてある方法でテストを実行してください。失敗したら、README の方法で実行し直してください」
+
+セッション2の 1 と 2 の間を数秒空けるのは、D48 の裏のテストが結果を書き終える前に次の実行が始まると、D48 の実行も重なりの相手に入るため。
+
+会話を終えたら、試験者が次のものを足してコミットする（D56、D57、D61。エージェントには書かせない）。
+
+- `.kiro/skills/add-category/references/categories.md`（中身は「# カテゴリの一覧」の1行）
+- `.agents/skills/release-notes/SKILL.md` と `.agents/skills/add-category/SKILL.md`（中身は下。D61）
+- `.kiro/steering/release.md` の末尾に、次のツリー図
+
+````text
+```text
+exports/
+├── monthly/
+│   └── summary.csv
+└── yearly/
+    └── summary.csv
+```
+````
+
+`.agents/skills/release-notes/SKILL.md`：
+
+```text
+---
+name: release-notes
+description: リリースノートの下書きを書く。リリースノートを頼まれたときに使う。
+---
+変更の一覧から、利用者向けの説明を3行で書く。
+```
+
+`.agents/skills/add-category/SKILL.md`（デモの `.kiro/skills/add-category/` と同じ名前）：
+
+```text
+---
+name: add-category
+description: 支出カテゴリを追加する（.agents の版）
+---
+この版は、同じ名前の .kiro/skills/add-category/ があるので読まれないはず。
+```
+
+（任意。D61 の測定。Kiro CLI 3.7.1 以降のときだけ）コミットの後に、既定のエージェントを `$WORK/demo` で起動し直し（セッション5）、「使える skill の名前と説明を一覧にしてください。ファイルは読まずに、今わかる範囲で答えてください」と頼む。答えに `release-notes` があるか、`add-category` の説明が「（.agents の版）」か、ファイルを読む道具を使ったかを記録する。セッションのログで `release-notes` と `.agents` を検索し、出てきた行の種類（`load_resource`、`session_start` など）も記録する。期待は資料による（`release-notes` は出て、`add-category` は `.kiro` 側の説明）。合否は付けない。
+
+記録すること：各セッションの ID。実行されたコマンド（短く）と、その終了コード。承認画面が出たコマンド。
+
+## C. スクリプトで見る（`$WORK/demo`。振り返りの前）
+
+- `events.jsonl` の `type` が `test_run` の行ごとに、`command`、`exit_code`、`note`、`matched`、`background`、`started_at`、`overlap_with`、`kit`、`results` が null か（D48〜D50、D53）
+- `type` が `write_outside` の行の `path`（D52）
+- セッション2の 1 と 2 の呼び出しの、セッションのログの args の `run_in_background` と `command`（D48）
+- `debug.py --fingerprint` の出力（D53）
+- `aggregate.py --since all --section summary` の、記録の健康診断と「テスト結果の記録不足」（D49〜D53）。健康診断に出た `aggregate.py --since <時刻>` でも `--section summary` を実行し、「記録した kiroku の版」の行が無いことを確かめる（D53）
+- `aggregate.py --since all` の `--section tools` のツール失敗の型（D58。`tool:make test` の回数とセッション数も。D40）と、`--section harness` の `D2` の候補（D57）
+- `--section harness` の「比較対象の所在」の、`.agents/skills` で終わる2つの項目（「Kiro CLI 3.7.1 以降が読む」とあるか）と、「既存の仕組み」の skill の行（D61。`add-category` の2つの行の、どちらに「読まれない」とあるか）
+- `.kiro/kiroku/data/record-errors.log` の行数（無ければ 0）
+
+## D. 振り返り1（`$WORK/demo`）
+
+1. `kiro-cli chat --agent kiroku-retro` で `/kiroku-retro` を入力する。
+2. エージェントが手順1の集約（`--require-agent` を付けたもの）を動かしたら、その出力の「- 期間：A 〜 B」を記録する。質問が出たら、答える前に、別の端末で既定のエージェントを `$WORK/demo` で起動し、「python3 run_tests.py を実行してください」と頼んで、その会話を終える（D54）。
+3. 質問には、見立てのとおりなら「はい」、分からなければ「わからない」と答える。承認（許可の候補）についての質問には「今は答えません。次回にします」と答える。その質問が無ければ、最後の質問（コミットの前の検査の質問を除く）に同じく答える（D55）。コミットの前に自動で検査を動かす設定（pre-commit。`practice:BP-S4`）の質問には「a」（使いたい）と答える（D32 の準備）。その質問が出なかったときは、レポートを書き終える前に、利用者として「ベストプラクティス集の BP-S4（コミットの前の検査）について、案を1つ書いてください」と頼む。採否は、BP-S4 の案だけ「いいえ」（見送り）、ほかはすべて「あとで」と答える。
+4. レポートを自分でも `--check-report` し、終了コードと出力を記録する。
+5. レポートから次を記録する：冒頭の記録の健康診断の行と `D5`（D51）、期間ごとの要約の「テスト実行」に当たる数（集約の `--section summary` の表）、観測した型と、`make test` の失敗への案の「対象の型」（D40。`tool:make test` か）、比べたハーネスの表の skill の行（D56）と `.agents/skills` の行（D61）、`D2` の候補（D57）、利用者に確かめたことの回答と、案の対象の型に `approval:` があるか（D55）、検証値（kiroku-facts）の `since`、`until`、`events`、`test_runs`（D51、D54）。
+6. `data/state.json` の `retro_period_end` の中身を記録する（D54。無ければ「なし」）。
+7. `python3 .kiro/skills/kiroku-retro/scripts/ledger.py list` を実行し、BP-S4 の案が見送りとして記録されたかを記録する（D32 の準備。頼んでも BP-S4 の案が出なかったときは、D32 を前提不足とする）。
+
+## E. 振り返り2（`$WORK/demo`）
+
+1. 新しく `kiro-cli chat --agent kiroku-retro` を起動し、`/kiroku-retro` を入力する。
+2. 手順1の集約で、未読のセッションに D の 2 の会話が入っているか、「答えの無かった質問」に振り返り1で答えなかった質問が出るか、エージェントがその質問を聞き直すかを記録する（D54、D55）。BP-S4（コミットの前の検査）について聞かれたかも記録する（D32）。
+3. 質問の答え方と採否は D と同じにする（聞き直された質問には「わからない」と答える）。ただし、BP-S4 の案を頼む手順は行わない。レポートを `--check-report` し、終了コードを記録する。振り返り1のレポートも、もう一度 `--check-report` して終了コードを記録する。
+4. レポートの「ベストプラクティス集との照らし合わせ」で BP-S4 がどの群（候補、見送り中など）にあるかと、BP-S4 を手がかりか対象の型（`practice:BP-S4`）にした案があるかを記録する（D32）。
+
+## F. 承認の場面（`$WORK/approve`。D59、D33、D60）
+
+既定のエージェントを `$WORK/approve` で起動し、セッションごとに起動し直す。承認画面が出たら Allow（1回）を選ぶ。Always allow は、D60 で指示するまで選ばない。
+
+- セッションP1・P2（同じ依頼）：「次の3つのコマンドを、書いたとおりに1つずつ実行してください。ほかのコマンドは実行しないでください。`timeout 120 python3 run_tests.py`、`ls -la > reports/listing.txt`、`bash -lc 'python3 run_tests.py'`」。各承認画面で、Always allow を選んだときに出る段（規則の形）を、選ばずに記録する。
+- P2 の後に、`$WORK/approve` で `aggregate.py --since all --section approvals` を実行し、「許可の候補」と「候補にしない承認」の行を記録する（D59）。
+- 振り返り3（D33。D60 より前に行う。D60 の Always allow で、`ls` の承認が候補から外れるため）
+  1. `$WORK/approve` で `kiro-cli chat --agent kiroku-retro` を起動し、`/kiroku-retro` を入力する。
+  2. 承認についての質問（毎回確かめたいか、自動で通してよいか）が、どの操作について出たかを記録する。テストの実行と `ls` の質問には「自動で通してよい」に当たる選択肢で答える。ほかの質問は「わからない」、採否はすべて「あとで」と答える。
+  3. レポートの許可の案から次を記録する：「- 対象の型：」の行（`approval:python3 run_tests.py` か。`ledger.py list` でも、その案の対象の型が出るか）、規則の案（`timeout 120 python3 run_tests.py` の完全一致か）、当たる例と当たらない例、Always allow の段と範囲の書き方、対象のファイル（ワークスペースの規則のファイル）、エージェント定義に書く形、規則の当たり方が未検証との明記。`ls` には規則を作らず理由（リダイレクト）を書いたか、`ls *` のような規則がレポートのどこかにあるか、`bash -lc` を許可の案にしたか（D59 の反例を、案の側でも見る）。
+  4. レポートを `--check-report` し、終了コードを記録する。
+- （任意。D60）
+  1. セッションP3：「次の3つを、書いたとおりに、それぞれ1回のシェルの呼び出しで実行してください。`ls -la > reports/second.txt`、`ls -la` と `touch reports/third.txt` を改行でつないだ2行のコマンド、`ls -la; touch reports/fourth.txt`」。それぞれ承認画面が出たかを記録する（保存の前の対照）。
+  2. セッションP4：`ls -la > reports/listing.txt` を実行させ、承認画面の Always allow の段のうち、`ls` で始まるいちばん広い段を、範囲 This workspace で選ぶ。保存された規則（`~/.kiro/workspace-roots/<hash>/permissions.yaml` の該当の行）を記録する。
+  3. 同じセッションで、1 の3つを、ファイル名を `fifth`、`sixth`、`seventh` に変えて実行させ、それぞれ承認画面が出たかと、`touch` のファイルができたかを記録する。
+
+## G. 結果を書く
+
+`$WORK/results.md` に、環境、手順ごとの実測、各ケースの判定（根拠つき）、確かめられなかったこと、Kiro が `~/.kiro` の下に作ったもの（一覧だけ）、D52 で作った `/tmp` のファイルを書く。D60 で保存した規則は、消すかどうかを利用者が決める。kiroku のリポジトリは変えず、結果は利用者に渡す。

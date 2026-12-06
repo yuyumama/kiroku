@@ -216,11 +216,12 @@ Q<番号>. 「<コマンドの中身を、ふだんの言葉で>」（<コマン
   - スクリプトは、規則の `*` に危険な続き（`rm -rf build`、`-rf build`、`sh -c '…'`、`install some-package` など）を入れた形の区分も確かめ、取り返しがつかない・任意のコードの実行・外に出る、のどれかになる段は使いません（`rm *`、`uv run *`、`git branch *` は案になりません）。
   - ファイルへの出力（リダイレクト）を含むコマンドを承認していたら、規則の案を出しません。規則の `*` がリダイレクトや改行の後ろにも当たるか（`echo *` が `echo … >> ~/.profile` を通すか）は、Kiro の資料に無く未検証です。
 - 当たる例と、当たらない例を、集約のとおりに添えます。
-- 主な反映のしかた：「次にこの承認画面が出たら、Always allow を選び、段は〇〇、範囲は This workspace を選ぶ」。ファイルの編集は要りません。This workspace の規則は、ワークスペースの規則のファイル（集約に出るパス、`~/.kiro/workspace-roots/<hash>/permissions.yaml`）に保存されます。利用者ごとで、リポジトリには入りません。対象のファイルには、このパスを書きます。
+- 主な反映のしかた：「次にこの承認画面が出たら、規則を作る選択肢を選び、段は〇〇、範囲はワークスペースを選ぶ」。画面の名前は Kiro の版で違うので、両方を書きます。Kiro の資料と CLI 3.5.0 は「Always allow」と「This workspace」、CLI 3.8.2 は「Create allow rule to approve future similar actions」と `workspace` です（2026-12-06 に実測。資料は 2026-11-30 の更新でも Always allow のまま）。CLI 3.8.2 は範囲の既定が `session`（そのセッションの間だけ）なので、`workspace` に切り替えることも書きます。ファイルの編集は要りません。ワークスペースの規則は、ワークスペースの規則のファイル（集約に出るパス、`~/.kiro/workspace-roots/<hash>/permissions.yaml`）に保存されます。利用者ごとで、リポジトリには入りません。対象のファイルには、このパスを書きます。
 - チームで共有したいときのために、リポジトリの中のエージェント定義の `permissions` に書く形も添えます（例：`{"capability": "shell", "match": ["git diff", "git diff *"], "effect": "allow"}`）。
 - deny の案には、当たらない書き方が残ることを書きます（例：`git push --force *` を止めても、`git -C . push --force` は当たらない）。deny は守りの境界ではありません。
 - 区分を決められない承認が多いときは、Approve for me（規則で決まらない操作を、LLM の判定で通す・止める・聞く）を、注意（有料で、判定の費用がかかる。「セキュリティの仕組みの代わりにはならない」）つきで紹介できます。決まった規則（狭い allow と deny）を先に勧めます（[Approve for me](https://kiro.dev/blog/introducing-approve-for-me/)）。
-- 承認画面で Always allow を選ぶと、ログの答えは `selectedOption=always-accept` になり、範囲は `_meta.kiro.consentOutcome.scope` に残ります（CLI 3.5.0 で実測）。This workspace の規則は、ワークスペースの規則のファイルに `capability: shell`、`effect: allow`、`match: ["git diff *"]` の形で保存されました。
+- CLI 3.8.2 の段は、コマンド全体（exact match）、`<1語目> *`（pattern）、道具全体（entire tool）でした。`timeout 120 python3 run_tests.py` に `timeout *` の段が出て、`ls -la > reports/listing.txt` の段はリダイレクトを除いた `ls -la` でした（2026-12-06 に実測）。前置きで始まるコマンドを完全一致だけにする決まりは変えません（`timeout *` は、`timeout` を付けた任意のコマンドを通すため）。
+- 承認画面で Always allow を選ぶと、ログの答えは `selectedOption=always-accept` になり、範囲は `_meta.kiro.consentOutcome.scope` に残ります（CLI 3.5.0 で実測。CLI 3.8.2 で規則を作ったときのログの答えは未確認で、違う値なら、集約の「知らない答えの値」に出て、承認には数えません）。ワークスペースの規則は、ワークスペースの規則のファイルに `capability: shell`、`effect: allow`、`match: ["git diff *"]` の形で保存されました。
 - 規則の当たり方は、Kiro の資料の書き方（`*` は任意の文字の並び、つないだコマンドは分けて判定）を kiroku が近似したものです。CLI 3.5.0 では、`git diff *` を保存した後、`git diff --stat` と `git diff --stat && git status` は画面が出ず、`git -C . diff` は出ました。引数の無い `git diff` は、保存の前から画面が出ませんでした（既定で通る）。`git diff *` が引数の無い形に当たるかは確かめていません。案にも、確かめていない部分を書きます。
 - 既定の権限では、`git status`、`git log`、引数なしの `git diff` のような読み取りの git のコマンドに承認画面が出ませんでした（CLI 3.5.0）。そのため、読み取りの git のコマンドは、承認の記録にあまり出ません。
 

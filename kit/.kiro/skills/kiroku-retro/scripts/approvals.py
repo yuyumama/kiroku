@@ -635,7 +635,7 @@ def summarize(answers, read, hashes, since, until, pairing, min_sessions, v12=Fa
                 entry["rule"], entry["rule_note"] = (approvals_v12.rule_for if v12 else rule_for)(
                     [r["key"] for r in approved])
             else:
-                entry["rule_note"] = "シェル以外の規則の書き方は、kiroku では確かめていない。承認画面の Always allow を使う"
+                entry["rule_note"] = "シェル以外の規則の書き方は、kiroku では確かめていない。承認画面で規則を作る（Always allow。CLI 3.8.2 では Create allow rule）"
             if rules and rules["changed"] and entry["last_approved"] and rules["changed"] > entry["last_approved"]:
                 entry["rules_changed"] = True
         out.append(entry)

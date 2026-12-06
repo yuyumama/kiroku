@@ -21,6 +21,18 @@ def default_config():
     return module.DEFAULT_CONFIG, module.ADDITIVE_KEYS, module.COUNT_KEYS, getattr(module, "POSITIVE_KEYS", {})
 
 
+def finish_note(target):
+    """最後の1行。テストの記録設定（config.json の tests）が無いときだけ、設定を頼む（#46）。"""
+    try:
+        tests = json.loads((Path(target) / ".kiro/kiroku/config.json").read_text(encoding="utf-8")).get("tests")
+    except (OSError, ValueError, AttributeError):
+        tests = None
+    if isinstance(tests, list) and tests:
+        return ("完了。テスト結果の記録の設定（config.json の tests）は %d 件あります。当たるかは "
+                "python3 .kiro/skills/kiroku-retro/scripts/doctor.py --command \"<テストのコマンド>\" で確かめられます。" % len(tests))
+    return "完了。テスト結果の記録は .kiro/kiroku/config.json の tests を設定してください。"
+
+
 def config_notes(target):
     """導入先の config.json について、知らせておくことを返す。"""
     defaults, additive, counts, positives = default_config()
@@ -197,7 +209,7 @@ def main():
     if args.update and args.python_command is None:
         for line in runner_notes(args.target):
             print(line)
-    print("完了。テスト結果の記録は .kiro/kiroku/config.json の tests を設定してください。")
+    print(finish_note(args.target))
 
 
 if __name__ == "__main__":

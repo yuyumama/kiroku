@@ -84,6 +84,21 @@ class InstallerTest(unittest.TestCase):
 
 
 class UpdateKeepsLauncherTest(unittest.TestCase):
+    def test_the_last_line_asks_for_the_test_setting_only_when_it_is_missing(self):
+        """#46：tests が設定済みでも「tests を設定してください」と出していた。"""
+        with tempfile.TemporaryDirectory() as root:
+            installer.install(root)
+            self.assertIn("tests を設定してください", installer.finish_note(root))   # 配る config.json は tests が空
+            path = Path(root) / ".kiro/kiroku/config.json"
+            config = json.loads(path.read_text(encoding="utf-8"))
+            config["tests"] = [{"match": "run_tests\\.py", "report": "reports/junit.xml", "format": "junit"}]
+            path.write_text(json.dumps(config), encoding="utf-8")
+            note = installer.finish_note(root)
+            self.assertNotIn("設定してください", note)
+            self.assertIn("1 件あります", note)
+            path.write_text("{", encoding="utf-8")   # 読めなければ、今までどおり頼む
+            self.assertIn("tests を設定してください", installer.finish_note(root))
+
     def test_update_warns_when_the_inherited_launcher_is_missing(self):
         """PR #13 のレビュー：引き継いだ起動名が動かないと、フックが黙って動かなくなる。
         再レビュー指摘3：代わりに案内する起動名も、実際に起動して確かめる。"""

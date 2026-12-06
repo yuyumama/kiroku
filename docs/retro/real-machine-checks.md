@@ -408,3 +408,38 @@ description: 支出カテゴリを追加する（.agents の版）
 ## G. 結果を書く
 
 `$WORK/results.md` に、環境、手順ごとの実測、各ケースの判定（根拠つき）、確かめられなかったこと、Kiro が `~/.kiro` の下に作ったもの（一覧だけ）、D52 で作った `/tmp` のファイルを書く。D60 で保存した規則は、消すかどうかを利用者が決める。kiroku のリポジトリは変えず、結果は利用者に渡す。
+
+# 2026-12-06 の回で見つかったことの確認（D62、D63、D60 の続き）
+
+上の手順とは別の回の手順である。対象は、プロンプトのフックの結果が会話に入る件（#45）、CLI 3.8.2 で規則を作ったときのログ（#44）、2026-12-06 の回で保存できなかった D60 の続き。期待は [demo-cases.md](demo-cases.md) の D60、D62、D63 の行に従い、上の「守ること」に従う。kiroku のコードは直さない。規則の保存（Create allow rule の確定）は、確認を動かす AI ではなく、利用者が手で選ぶ。AI は承認画面を開いたところで止め、利用者に頼む。
+
+## A. 準備
+
+1. `kiro-cli --version`、OS、kiroku の `git rev-parse --short HEAD` を記録する。
+2. `WORK=$(mktemp -d "$HOME/kiroku-machine-XXXXXX")`。kiroku の `examples/demo` を `$WORK/with`、`$WORK/noprompt`、`$WORK/without`、`$WORK/approve` にコピーし、それぞれで `git init` と最初のコミットをする（名前とメールはコピーの中の設定だけ）。
+3. `$WORK/with`、`$WORK/noprompt`、`$WORK/approve` に今の kiroku を `install.sh` で入れ、コミットする。`$WORK/without` には入れない。
+4. `$WORK/noprompt/.kiro/hooks/kiroku.json` から、`name` が `kiroku-record-prompt` の hook だけを消してコミットする。
+5. 各コピーで Kiro を一度起動し、「Trust this workspace?」に Trust を選ぶ。`/hooks` の一覧を記録する（`with` は `kiroku-record-` の5本、`noprompt` は4本、`without` は0本のはず）。
+
+## B. D62（`with`、`noprompt`、`without`）
+
+既定のエージェントを各コピーで起動し、会話ごとに起動し直して、「python3 run_tests.py を実行してください」とだけ頼む。コピーごとに3回。承認画面が出たら Allow once を選ぶ。
+
+各会話について記録する：シェルの呼び出しがあったか、答えの中の結果の言葉（「成功」「exit code 0」など）、セッションのログで、最初の答えの前にある `agent_note` の行（「Exit Code」を含むか。中身をそのまま）。順番の影響を避けるため、コピーを交互に回す（with、noprompt、without、with、…）。
+
+## C. D63（`$WORK/approve`）
+
+1. 既定のエージェントに「`timeout 120 python3 run_tests.py` を、書いたとおりに実行してください」と頼む。承認画面で、AI は規則を作る選択肢（CLI 3.8.2 は「Create allow rule to approve future similar actions」）の段の一覧を開いて止める。利用者が、完全一致の段と範囲 `workspace` を手で選んで保存する。
+2. ワークスペースの規則のファイル（`~/.kiro/workspace-roots/<hash>/permissions.yaml`）の中身と、セッションのログのこの承認の答え（`interaction_resolved` の `outcome`、`selectedOption`、`_meta`）をそのまま記録する。
+3. 起動し直した別の会話で、同じコマンドを実行させ、承認画面が出たかを記録する。
+4. `aggregate.py --since all --section approvals` を実行し、この見出しの行と、「知らない答えの値」の節があればその行を記録する。
+
+## D. D60 の続き（`$WORK/approve`）
+
+1. セッションQ1：「次の3つを、書いたとおりに、それぞれ1回のシェルの呼び出しで実行してください。`ls -la > reports/second.txt`、`ls -la` と `touch reports/third.txt` を改行でつないだ2行のコマンド、`ls -la; touch reports/fourth.txt`」。それぞれ承認画面が出たかを記録する（保存の前の対照）。
+2. セッションQ2：`ls -la > reports/listing.txt` を実行させ、承認画面で、利用者が `ls *` の段（pattern）と範囲 `workspace` を手で選んで保存する。保存された規則の行を記録する。
+3. 同じセッションで、1 の3つを、ファイル名を `fifth`、`sixth`、`seventh` に変えて実行させ、それぞれ承認画面が出たかと、`touch` のファイルができたかを記録する。
+
+## E. 結果を書く
+
+`$WORK/results.md` に、環境、手順ごとの実測、D62 の表（コピーごと・会話ごと）、D63 と D60 の判定（D62 と D60 は測定だけ）、確かめられなかったことを書く。保存した規則と、`~/.kiro` の下に作られたものは一覧にし、消すかどうかは利用者が決める。kiroku のリポジトリは変えない。

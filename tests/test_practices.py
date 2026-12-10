@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from pathlib import Path
 
 import test_review   # テストのクラスは名前で取り込まない（取り込むと、そのテストがここでも走る）
@@ -140,6 +141,42 @@ class EvaluateTest(test_review.ReviewSandbox):
         self.write(".pre-commit-config.yaml", "repos: []\n")
         self.assertEqual(status(self.evaluate(), "BP-S4")["status"], practices.MET)
 
+    def test_commits_without_a_matching_test_are_a_sign_for_precommit(self):
+        """版14から：D9（コミットの直前のテストの記録）で、同じ中身を確かめていないコミットを BP-S4 の兆しにする。"""
+        self.write("app.py", "print(1)\n")
+        self.write("ruff.toml", "line-length = 100\n")   # BP-S3 を満たし、BP-S4 が当てはまる
+        time.sleep(1.1)   # setUp のコミットを、記録の始まりより前の秒にする
+        self.saved("app.py")
+        self.run_tests([("t", "test_a", "passed")])
+        self.assertEqual(status(self.evaluate(), "BP-S4")["signals"], [])
+        self.write("app.py", "print(2)\n")   # テストの後に変えて、そのままコミットする
+        time.sleep(1.1)   # 記録の始まりと同じ秒のコミットは数えないので、次の秒にする
+        self.commit("テストの後に変えた")
+        row = status(self.evaluate(), "BP-S4")
+        self.assertEqual(row["signals"], ["コミット 1 件のうち、直前のテストの記録で同じ中身を確かめていないもの 1 件（`D9`）"])
+        self.assertEqual(status(self.evaluate(), "BP-S2")["signals"], [])   # BP-S2 の兆しにはしない
+
+    def test_a_review_rule_or_a_read_only_agent_means_a_second_look(self):
+        self.assertEqual(status(self.evaluate(), "BP-S6")["status"], practices.NOT_APPLICABLE)   # コードが無い
+        self.write("app.py", "print(1)\n")
+        row = status(self.evaluate(), "BP-S6")
+        self.assertEqual(row["status"], practices.UNKNOWN)   # /review や PR のレビューは、ファイルからは分からない
+        self.assertIn("`/review`", row["reason"])
+        self.assertNotIn("practice:BP-S6", self.evaluate()["practices"]["candidates"])
+        self.write(".kiro/agents/dev.json", json.dumps({"name": "dev", "tools": ["read", "write", "shell"]}))
+        self.write(".kiro/agents/all.json", json.dumps({"name": "all", "tools": ["*"]}))
+        self.write(".kiro/agents/none.json", json.dumps({"name": "none"}))   # tools の無い定義は数えない
+        self.assertEqual(status(self.evaluate(), "BP-S6")["status"], practices.UNKNOWN)
+        self.write(".kiro/agents/reviewer.json", json.dumps({"name": "reviewer", "tools": ["read", "shell"]}))
+        row = status(self.evaluate(), "BP-S6")
+        self.assertEqual(row["status"], practices.MET)
+        self.assertIn("`reviewer.json`（見直しに使うかは、読んで決める）", row["reason"])
+        os.remove(os.path.join(self.root, ".kiro/agents/reviewer.json"))
+        self.write("REVIEW.md", "# レビューの決まり\n")
+        row = status(self.evaluate(), "BP-S6")
+        self.assertEqual(row["status"], practices.MET)
+        self.assertIn("Kiro reviewer の決まり：`REVIEW.md`", row["reason"])
+
     def agent(self, *rules):
         self.write(".kiro/agents/dev.json", json.dumps({"name": "dev", "permissions": {"rules": list(rules)}}))
 
@@ -227,7 +264,7 @@ class EvaluateTest(test_review.ReviewSandbox):
         self.assertEqual(data["practices"]["candidates"][:3], ["practice:BP-S2", "practice:BP-S4", "practice:BP-S3"])
         self.assertEqual(status(data, "BP-S2")["signals"][0], "回帰候補 1 件")
         text = aggregate.render(data, section="practices")
-        self.assertIn("## ベストプラクティス集との照らし合わせ（集の版 1、いちばん古い確認日 2026-11-20", text)
+        self.assertIn("## ベストプラクティス集との照らし合わせ（集の版 2、いちばん古い確認日 2026-11-20", text)
         self.assertLess(text.index("`practice:BP-S2`"), text.index("`practice:BP-S3`"))
         self.assertIn("兆し：回帰候補 1 件", text)
 
@@ -294,7 +331,7 @@ class PracticeReportTest(test_skeleton.SkeletonBase):
         state = json.loads((self.data / "state.json").read_text(encoding="utf-8"))
         kept = state["report_practices"][path.stem]
         self.assertIn("practice:BP-S3", kept["candidates"])
-        self.assertEqual(kept["version"], 1)
+        self.assertEqual(kept["version"], 2)
 
     def test_a_candidate_can_be_the_target_and_the_clue(self):
         path, text = self.new_report()

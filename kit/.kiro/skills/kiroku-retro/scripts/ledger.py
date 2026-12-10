@@ -5,6 +5,7 @@
   python3 .kiro/skills/kiroku-retro/scripts/ledger.py list
   python3 .kiro/skills/kiroku-retro/scripts/ledger.py adopt P1
   python3 .kiro/skills/kiroku-retro/scripts/ledger.py reject P2 --reason "今は不要"
+  python3 .kiro/skills/kiroku-retro/scripts/ledger.py reject P3 --why intended --reason "わざと手で確かめている"
   python3 .kiro/skills/kiroku-retro/scripts/ledger.py adopt 2026-11-13-0856#P1
 
 案は、レポートの「### P1. 見出し」と「- 対象の型：`種類:名前`」の行から読む。
@@ -32,6 +33,11 @@ FORM = re.compile(r"^\s*[-*]\s*形[：:]\s*(.*)$")   # 案の形（hook、steeri
 REPORT_NAME = re.compile(r"(\d{4}-\d\d-\d\d-\d{4})(\d\d)?(?:-\d+)?$")
 TARGET_KINDS = ("topic", "tool", "denied", "cancelled", "timeout", "test", "practice", "approval")
 YOUNG_DAYS = 3  # これより日が浅いうちは、効果を判定しない
+# 見送りの理由の区分（--why）。利用者がはっきり選んだときだけ記録する。理由のメモ（--reason）を分類はしない。
+# 見送りが、案の誤り（kiroku の見立ての外れ）か、利用者の方針か、効果の見積もりかを、次の振り返りで分けて見るため。
+WHY = (("wrong", "案が誤っている"), ("intended", "わざとそうしている"), ("small", "効果が小さい"), ("later", "今はしない"))
+WHY_MEANINGS = {"wrong": "見立てが事実と違う", "intended": "今のやり方を、わざと続ける",
+                "small": "手間に見合わない", "later": "時期の問題で、今はしない"}
 
 
 def form_of(value):
@@ -208,10 +214,12 @@ def resolve(root, name):
     return matched[0] if matched else None
 
 
-def record(root, proposal, decision, target=None, reason=None):
+def record(root, proposal, decision, target=None, reason=None, why=None):
     entry = {"id": proposal["id"], "decision": decision, "title": proposal["title"],
              "target": target or proposal["target"], "reason": reason,
              "ts": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")}
+    if why:
+        entry["why"] = why   # 見送りの理由の区分（WHY）。無い記録（以前の版）は「区分なし」として読む
     os.makedirs(data_dir(root), exist_ok=True)
     with open(os.path.join(data_dir(root), "ledger.jsonl"), "a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n")
@@ -367,6 +375,7 @@ def tracking(root, occurrences, data_start, now, exposure=None):
         decided = _parse(entry["ts"])
         row = {"id": entry["id"], "title": entry.get("title"), "target": entry.get("target"),
                "decided_at": entry["ts"], "reason": entry.get("reason"),
+               "why": entry.get("why") if entry.get("why") in dict(WHY) else None,
                "files": [], "applied_at": None, "applied_basis": None, "observed": None}
         # 反映：採用した案の「対象のファイル」が、レポートを作った後に変わった時刻（人の申告は要らない）。
         # 対象のファイルが書かれていない案（以前の版、初期導入の提案など）は、採用の時刻で比べる。
@@ -428,6 +437,10 @@ def main(argv=None):
         sub.add_argument("id", help="案の番号（P1）または レポート名#P1")
         sub.add_argument("--target", help="対象の型。レポートに書かれていないときに指定する")
         sub.add_argument("--reason", help="理由のメモ")
+        if name == "reject":
+            sub.add_argument("--why", choices=[key for key, _ in WHY],
+                             help="見送りの理由の区分。利用者が選んだときだけ付ける：%s"
+                                  % "、".join("%s＝%s（%s）" % (key, label, WHY_MEANINGS[key]) for key, label in WHY))
     args = parser.parse_args(argv)
     root, refused = script_root(args.root)
     if refused:
@@ -472,9 +485,10 @@ def main(argv=None):
         print("対象の型は %s のいずれかで始めてください: %s" % ("、".join(k + ":" for k in TARGET_KINDS), target))
         return 1
     entry = record(root, proposal, "adopted" if args.command == "adopt" else "rejected",
-                   target, args.reason)
-    print("記録しました：%s を%s（対象の型：%s）" % (
-        entry["id"], "採用" if entry["decision"] == "adopted" else "見送り", entry["target"] or "記載なし"))
+                   target, args.reason, getattr(args, "why", None))
+    print("記録しました：%s を%s（対象の型：%s%s）" % (
+        entry["id"], "採用" if entry["decision"] == "adopted" else "見送り", entry["target"] or "記載なし",
+        "、理由の区分：%s" % dict(WHY)[entry["why"]] if entry.get("why") else ""))
     if not entry["target"]:
         print("対象の型が無いので、その後の増減は追跡できません。--target で指定できます。")
     return 0

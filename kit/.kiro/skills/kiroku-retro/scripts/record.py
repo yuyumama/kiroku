@@ -69,6 +69,10 @@ DEFAULT_CONFIG = {
     # 常時読み込みの決まり（steering と AGENTS.md）の合計の目安（文字数）。超えているとき、常時読み込みの
     # ファイルに足す案には、削るもの・移すものを書かせる（骨組みの版12から）。最初の値で、根拠は薄い。
     "steering_always_chars": 8000,
+    # 直らない修正の繰り返し（診断の D8）にする回数。同じセッションで、書き込みの後に同じテストを動かしても
+    # 失敗が続いた回数がこれ以上なら、候補にする（骨組みの版14から）。最初の値で、根拠は薄い
+    # （obra/superpowers の systematic-debugging の「3回直して駄目なら、止めて設計を疑う」に合わせた）。
+    "stuck_fix_attempts": 3,
 }
 EXIT_CODE_RE = re.compile(r"Exit Code:\s*(-?\d+)\s*$")
 TIMEOUT_RE = re.compile(r"(?i)\btimed out after\b")
@@ -185,7 +189,8 @@ COUNT_KEYS = {"output_tail_chars": "失敗の出力を残さない", "one_step_m
 
 # 1 以上の整数で指定する項目と、その意味。範囲外や数でない値は、既定値で動く。
 POSITIVE_KEYS = {"approval_min_sessions": "承認を許可の候補にする、別々のセッションの数",
-                 "steering_always_chars": "常時読み込みの決まりの合計の目安（文字数）"}
+                 "steering_always_chars": "常時読み込みの決まりの合計の目安（文字数）",
+                 "stuck_fix_attempts": "直らない修正の繰り返し（D8）にする、失敗が続いた回数"}
 
 
 def positive_setting(config, key):

@@ -248,6 +248,23 @@ class LedgerTest(ReviewSandbox):
         self.assertEqual(self.cli("adopt", "P9").returncode, 1)
         self.assertEqual(self.cli("adopt", "P1", "--target", "bogus:x").returncode, 1)
 
+    def test_a_rejection_may_carry_the_reason_the_user_chose(self):
+        """版14から：見送りに、利用者が選んだ理由の区分（--why）を残せる。区分の無い記録（以前の版）も読める。"""
+        self.report("2026-11-08-0900", self.REPORT)
+        done = self.cli("reject", "P1", "--why", "intended", "--reason", "わざと手で確かめている")
+        self.assertIn("理由の区分：わざとそうしている", done.stdout)
+        self.assertEqual(ledger.decisions(self.root)["2026-11-08-0900#P1"]["why"], "intended")
+        self.assertNotEqual(self.cli("reject", "P2", "--why", "bogus").returncode, 0)   # 決めた区分だけ
+        self.assertNotEqual(self.cli("adopt", "P2", "--why", "small").returncode, 0)    # 採用には付けない
+        self.decide("2026-11-08-0900#P2", "rejected", 0, "topic:テスト実行コマンド")   # 区分の無い、以前の記録
+        data = aggregate.aggregate(self.root)
+        self.assertEqual({row["id"]: row["why"] for row in data["rejected"]},
+                         {"2026-11-08-0900#P1": "intended", "2026-11-08-0900#P2": None})
+        text = aggregate.render(data, section="review")
+        self.assertIn("理由の区分（利用者が選んだもの）：わざとそうしている 1 件、区分なし 1 件。", text)
+        self.assertIn("見送り %s、区分：わざとそうしている）" % ledger.decisions(self.root)["2026-11-08-0900#P1"]["ts"],
+                      text)
+
     def backdate(self, days_ago, count, command="npm run build"):
         """過去の日付のツール失敗を、記録に直接書く。"""
         self.data.mkdir(parents=True, exist_ok=True)

@@ -79,12 +79,14 @@ steering が合うのは、人の判断が要る方針、前提知識、仕組�
 - 速く終わるようにし、タイムアウトを設定します（既定は60秒）。
 - 入力を検証します。まず狭い対象で試してから広げます。
 - 終了コード 0 の標準出力はエージェントの文脈に入ります。出力は必要なものだけにします。
+- 作業の終わり（Agent Stop）の hook で、テストの失敗をエージェントに返して直させる案は、「未検証」と書きます。Kiro の文書の書き方がそろっていないためです（[Hook actions](https://kiro.dev/docs/hooks/actions/)、2026-12-08 更新：0 以外で終わると、標準エラーをエージェントに送る。[Exit codes](https://kiro.dev/docs/reference/exit-codes/)、2026-11-26 更新：0 と 2 以外は、警告として表示する。[Hooks のトリガー](https://kiro.dev/docs/hooks/types/)の Agent Stop の節には、出力の扱いの記載が無い）。kiroku は実機で確かめていません。確かめ方（わざと失敗するテストを置き、作業の終わりの hook の後に、エージェントが直しに戻るか）を添え、戻らなければ、失敗を人が見る場所に出す用途にとどめます。サブエージェントの終わり（Subagent Stop。CLI V3）は、`decision: block` で続けて直させる書き方が文書にあります。
 
 ## agent の案
 
 - ツールと権限は、その役割に要る範囲に絞ります。
 - 確認なしで許可するのは、信頼できる操作だけにします。
 - steering や skill を使わせるなら、`resources` に明示します。
+- 変更を見直す役のエージェント（BP-S6）は、書き込みの道具を持たせず（`tools` を `read` と `shell` などにする）、サブエージェントとして呼びます。書いた会話とは別の文脈で読むので、書いた経緯に引きずられません（[Sub-agents](https://kiro.dev/docs/custom-agents/subagents/)、[Custom agent examples](https://kiro.dev/docs/custom-agents/examples/)）。有料のプランの既定のエージェントなら、Kiro reviewer（`/review`。Preview）と、リポジトリのルートの `REVIEW.md` を先に案にします。`REVIEW.md` の変更は、マージした後に効きます。
 
 ## 一歩先の案
 
@@ -107,8 +109,8 @@ steering が合うのは、人の判断が要る方針、前提知識、仕組�
 |---|---|---|---|
 | V1 | まとめる | 2つ以上の型が、同じ作業・同じファイル・同じ欠けた仕組みから来ている | 1つの仕組みで複数の型を無くす。重なる個別の案は、この案に置き換える |
 | V2 | 決まりを仕組みに上げる | 決まりがあるのに守られない型。毎回機械的に判定できる決まり | hook、テスト、lint。仕組みにした決まりの文章は、削るか短い参照にする |
-| V3 | 確かめる手段を渡す | 完了の報告の後に指摘が来る。確認の手順が文章だけ。利用者が毎回、手作業で確かめている（集約の「手作業の確認」）。テストの記録が無い。`D5` で、書き込みの後にテストを実行したターンが少ない（集約の「記録の健康診断」で、テストの結果を取り込めていない期間は、この数は出ない。記録の欠けを、確かめていないことの根拠にしない） | 通ったか落ちたかを返すコマンド、終了時の hook、テスト |
-| V4 | 早く知らせる | 誤りに気づくのが遅い（CI や人のレビューで初めて分かる）。`D5` に保存時・終了時の検査や pre-commit が無い | 保存時・実行前・終了時の検査、pre-commit に前倒しする |
+| V3 | 確かめる手段を渡す | 完了の報告の後に指摘が来る。確認の手順が文章だけ。利用者が毎回、手作業で確かめている（集約の「手作業の確認」）。テストの記録が無い。`D5` で、書き込みの後にテストを実行したターンが少ない（集約の「記録の健康診断」で、テストの結果を取り込めていない期間は、この数は出ない。記録の欠けを、確かめていないことの根拠にしない）。`D7`（同じ中身のまま成否が変わるテスト。結果を信じられない確かめ方）。`D8`（直しても同じテストの失敗が続く） | 通ったか落ちたかを返すコマンド、終了時の hook、テスト。`D7` なら、不安定なテストを直すか分けて、結果を信じられる確かめ方にする。`D8` なら、決まった回数直して通らなければ、止めて原因を調べ、人に相談する手順（skill や決まり） |
+| V4 | 早く知らせる | 誤りに気づくのが遅い（CI や人のレビューで初めて分かる）。`D5` に保存時・終了時の検査や pre-commit が無い。`D9` で、直前のテストの記録で同じ中身を確かめていないコミットがある | 保存時・実行前・終了時の検査、pre-commit に前倒しする |
 | V5 | 減らす・保つ | `D1`（読み込まれない）、`D2`（参照先が無い。「候補」は行を読んで参照と確かめたものだけ）、`D3`（同じ文）、常時読み込みの合計が目安を超えている | 削る、直す、まとめる、条件付きにする |
 | V6 | うまくいった道を残す | 試行錯誤の末に通った手順や、同じ手順を別のセッションで繰り返している | 確かめ方つきの skill |
 | V7 | 先回りする | 取り返しのつかない操作に近づいた（実行前に止められた呼び出し、権限による拒否）。1回でもよい | 守りの仕組み（実行前の hook、deny 規則）を確かめる・足す |
@@ -118,7 +120,7 @@ steering が合うのは、人の判断が要る方針、前提知識、仕組�
 
 - **V1**：同じ問題が繰り返すなら、案内か検査を良くして、起きにくくするか、起きないようにする（Böckeler）。結果を、手順や決まりのどの要素に帰すかを決めてから改訂する（[GEPA](https://arxiv.org/abs/2507.19457)）。
 - **V2**：決まりの文を強調しても守られないなら、その決まりは hook に移す。hook は、例外の無い決まりだけにする（[Claude Code のベストプラクティス](https://code.claude.com/docs/en/best-practices)）。文章の決まりを lint の規則にし、文書の行は短い参照にする（[codemyrules](https://github.com/clirimajeti/codemyrules)）。
-- **V3**：通ったか落ちたかを返す、実行できるものを渡す（Claude Code のベストプラクティス）。テストの道具を渡すと、エージェントの性能が大きく上がった（[Anthropic, Effective harnesses for long-running agents](https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents)）。
+- **V3**：通ったか落ちたかを返す、実行できるものを渡す（Claude Code のベストプラクティス）。テストの道具を渡すと、エージェントの性能が大きく上がった（[Anthropic, Effective harnesses for long-running agents](https://www.anthropic.com/engineering/effective-harnesses-for-long-running-agents)）。同じコードで成功と失敗の両方を示すテスト（flaky）は、結果を信じられないので、確かめる手段として働かない（[Google Testing Blog, Flaky Tests at Google and How We Mitigate Them](https://testing.googleblog.com/2016/05/flaky-tests-at-google-and-how-we.html)、2016-05-27）。3回直して通らなければ、直し続けずに止め、設計を疑い、人と話す（[obra/superpowers の systematic-debugging](https://github.com/obra/superpowers/blob/main/skills/systematic-debugging/SKILL.md)）。
 - **V4**：安い検査は早い段階（変更の直後、コミットの前）に置く（Böckeler の keep quality left）。pre-commit が無いと、5秒で得られる結果を CI で10分待つ（[Factory, Agent Readiness](https://factory.com/news/agent-readiness)）。
 - **V5**：望む結果に要る、最小の情報だけを常に読ませる（[Anthropic, Effective context engineering](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents)）。コードを読めば分かることは書かない（Claude Code のベストプラクティス）。文書がもう支えられていない記述（存在しないパス、当たらない読み込み条件）を見つけて直す（[driftlint](https://github.com/alifurkangokce/driftlint)）。
 - **V6**：試行錯誤の末に通った手順は、繰り返す前に skill にする。昇格の条件は、通った確認、名前のある失敗の型、除外した行き止まり（[self-learning-skills](https://github.com/Kulaxyz/self-learning-skills)）。

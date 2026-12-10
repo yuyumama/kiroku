@@ -1,6 +1,6 @@
 # ハーネスのベストプラクティス集
 
-<!-- kiroku-best-practices:1 -->
+<!-- kiroku-best-practices:2 -->
 
 kiroku が配る、プロジェクトに依らないハーネス（決まり、hook、skill、エージェントの設定、権限、テストや検査の仕組み）のベストプラクティスです。
 振り返りのたびに、集約（`aggregate.py` の「ベストプラクティス集との照らし合わせ」）が、項目ごとに、このプロジェクトの今の状態を決めます。判定は `scripts/practices.py` が項目の ID ごとに持ち、ファイルと記録だけから決めます。同じ入力からは、いつも同じ結果になります。
@@ -54,13 +54,15 @@ kiroku が配る、プロジェクトに依らないハーネス（決まり、h
 - 何のためか：決まりを読んで守るのを待たず、毎回、機械的に確かめるため。言い換え：作業の終わりやファイルの保存のときに、テストや lint が自動で動く設定があること。
 - 当てはまる条件：BP-S1 を満たす。
 - 満たした証拠：kiroku 以外の hook のうち、トリガーが作業の終わり（Stop）、保存時（File Save）、ファイルの作成時、タスクの後のどれかで、呼ぶコマンドがテストの記録設定（`match`）か、lint・型検査・整形の道具に当たるもの。
-- 案の形：作業の終わりにテストを動かし、失敗をエージェントに返す hook。保存時の lint。
+- 案の形：作業の終わりにテストを動かす hook。保存時の lint。作業の終わり（Agent Stop）の hook が失敗を返したときに、エージェントがそれを受け取って直しに戻るかは、Kiro の文書の書き方がそろっておらず（Hook actions は「0 以外の終了で、標準エラーをエージェントに送る」、Exit codes は「0 と 2 以外は警告として表示する」）、kiroku は実機で確かめていない。案には「未検証」と書き、確かめ方（わざと失敗するテストを置き、作業の終わりの hook の後に、エージェントが直しに戻るかを見る）を添える。戻らなければ、失敗を人が見る場所に出す用途にとどめる。サブエージェントの作業の終わり（Subagent Stop。CLI V3）は、続けて直させる書き方（`decision: block`）が文書にある。
 - 聞き方：「作業の終わりに、テストを自動で動かす設定（hook）を使えます。使いますか？」 a 使いたい → 案を出す／b 使わないと決めている → 出さない／c わからない → 様子見／d その他。
 - 出典：
-  - [Kiro, Hooks のトリガー](https://kiro.dev/docs/hooks/types/)（2026-11-18 更新）：Agent Stop の用途に「code compilation, testing, formatting」、File Save に「Run linting and formatting」。
+  - [Kiro, Hooks のトリガー](https://kiro.dev/docs/hooks/types/)（2026-12-08 更新）：Agent Stop の用途に「Compile code and report any failures to the agent」、File Save に「Run linting and formatting」。Agent Stop の節には、hook の出力や終了コードがどう扱われるかの記載が無い。Subagent Stop は「`block` asks the subagent to keep working.」
+  - [Kiro, Hook actions](https://kiro.dev/docs/hooks/actions/)（2026-12-08 更新）：「If the command returns any other exit code, the stderr output of the command is sent to the agent, and the agent is notified that the hook returned an error.」
+  - [Kiro, Exit codes](https://kiro.dev/docs/reference/exit-codes/)（2026-11-26 更新）：hook の終了コードの表は「0 Hook succeeded」「2 (PreToolUse only) Block tool execution; STDERR returned to LLM」「Other Hook failed; STDERR shown as warning」。
   - [Claude Code, Best practices](https://code.claude.com/docs/en/best-practices)：「If something has to happen every time, make it a hook, a deny rule, or a managed setting.」
   - [Böckeler, Harness engineering](https://martinfowler.com/articles/harness-engineering.html)（2026-04-02）：ハーネスは案内（guides）と検査（sensors）の組。検査は早い段階に置く（keep quality left）。
-- 確認日：2026-11-24
+- 確認日：2026-12-11
 
 ## BP-S3. lint や型検査の設定がある
 
@@ -96,6 +98,20 @@ kiroku が配る、プロジェクトに依らないハーネス（決まり、h
 - 出典：
   - [kodustech/agent-readiness](https://github.com/kodustech/agent-readiness)：基準 `ci-runs-tests`。
 - 確認日：2026-11-24
+
+## BP-S6. 変更を、書いた会話とは別の文脈で見直す手段がある
+
+- 何のためか：変更を書いた会話は、自分が書いたものの誤りを見落としやすい。書いた経緯を持たない別の文脈（別のエージェント、別のレビュー）で見直すと、その見落としを拾える。言い換え：Kiro が書いた変更を、別の目で確かめる仕組みがあること。
+- 当てはまる条件：プログラムのコードがある。
+- 満たした証拠：リポジトリのルートに、Kiro reviewer の決まり（`REVIEW.md`、`REVIEW_RULES.yaml`）がある。または、リポジトリの中のエージェント定義（`.kiro/agents/*.json`、kiroku 自身のものを除く）に、書き込みの道具（`write`、`fs_write`、`@builtin`、`*`）を持たないものがある（見直しに使うかは、振り返りのエージェントが読んで決める）。どちらも無ければ「未確認」。`/review` は決まりのファイルが無くても使え、PR のレビューはリポジトリの外にあるため。
+- 案の形：Kiro reviewer（`/review`。Preview）で、変更を、書いた会話とは別に見直す。決まりはリポジトリのルートの `REVIEW.md` に書く（重大とするもの、報告しないもの、根拠の示し方（ファイルと行））。決まりの変更は、マージした後に効く（ブランチが分かれた時点の `REVIEW.md` を読む）。reviewer を使えないとき（無料のプラン、カスタムエージェントの会話）は、書き込みの道具を持たないレビュー用のエージェントを `.kiro/agents/` に置き、サブエージェントとして呼ぶ。
+- 聞き方：「Kiro が書いた変更を、書いた会話とは別の目（Kiro の `/review`、レビュー用のエージェント、PR のレビューなど）で見直していますか？」 a 見直していない、使いたい → 案を出す／b 見直している → 出さない／c わからない → 様子見／d その他。
+- 出典：
+  - [Kiro, Kiro reviewer (Preview) in Kiro CLI](https://kiro.dev/changelog/cli/introducing-kiro-reviewer-preview-cli/)（2026-12-01）：「In a git repository, run `/review` to review your changes.」「Kiro reviewer is for paid Kiro plans only.」「Kiro reviewer works with the default agent in local sessions, not in cloud sessions, plan mode, or custom agents.」`REVIEW.md` と `REVIEW_RULES.yaml` は「from the point where your branch split off from its base」読む。
+  - [Kiro, Sub-agents](https://kiro.dev/docs/custom-agents/subagents/)（2026-12-08 更新）：サブエージェントは、それぞれの文脈（context window）、道具、権限で動く。どのカスタムエージェントも、サブエージェントとして呼べる。
+  - [Kiro, Custom agent examples](https://kiro.dev/docs/custom-agents/examples/)（2026-10-10 更新）：レビュー用のエージェント（code-review-agent）の例は、道具を `read` と `shell` だけにしている。
+  - [Claude Code, Customize Code Review](https://code.claude.com/docs/en/code-review-customize)（2026-12-11 に確認）：`REVIEW.md` に、重大とするもの、報告しないもの（「Anything CI already enforces」）、根拠の求め方（「behavior claims need a `file:line` citation」）を書く。「never from the pull request's own changes」。
+- 確認日：2026-12-11
 
 ## BP-P1. 取り返しのつかない操作を止める規則がある
 

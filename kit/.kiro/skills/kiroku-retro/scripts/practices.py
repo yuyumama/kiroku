@@ -72,6 +72,11 @@ LOCKS = {"package.json": ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock
          "Pipfile": ("Pipfile.lock",), "go.mod": ("go.sum",), "Cargo.toml": ("Cargo.lock",),
          "Gemfile": ("Gemfile.lock",), "composer.json": ("composer.lock",)}
 REQUIREMENTS = re.compile(r"^requirements[\w.-]*\.txt$")
+# Kiro reviewer の決まりのファイル（リポジトリのルート。BP-S6）。Kiro の changelog（2026-12-01）
+REVIEW_FILES = ("REVIEW.md", "REVIEW_RULES.yaml")
+# エージェント定義の tools のうち、ファイルに書き込める道具（BP-S6）。CLI V3 の write、以前の名前の fs_write、
+# すべての組み込みの道具（@builtin）、すべての道具（*）
+WRITE_TOOLS = {"write", "fs_write", "@builtin", "*"}
 
 
 def collection(path=COLLECTION):
@@ -203,6 +208,33 @@ class Facts:
                 continue
         return False
 
+    def readonly_agents(self):
+        """書き込みの道具を持たないエージェント定義（kiroku 自身のものを除く）のファイル名。tools の無い定義は数えない。"""
+        names = []
+        for path in sorted(glob.glob(os.path.join(glob.escape(os.path.join(self.root, ".kiro", "agents")), "*.json"))):
+            name = os.path.basename(path)
+            if name == OWN_AGENT:
+                continue
+            try:
+                profile = json.loads(_read(path) or "")
+            except ValueError:
+                continue
+            tools = profile.get("tools") if isinstance(profile, dict) else None
+            if isinstance(tools, list) and tools and all(isinstance(t, str) for t in tools) \
+                    and not WRITE_TOOLS & {t.strip() for t in tools}:
+                names.append(name)
+        return names
+
+    def commit_signals(self):
+        """コミットの前に、同じ中身でテストを確かめていない兆し（D9。BP-S4。版14から）。"""
+        commits = (self.data.get("diagnostics") or {}).get("commits") or {}
+        counts = commits.get("counts") or {}
+        unchecked = sum(counts.get(kind, 0) for kind in ("changed", "failed", "no_test"))
+        if not commits.get("total") or not unchecked or ((self.data.get("health") or {}).get("tests") or {}).get("blind"):
+            return []
+        return ["コミット %d 件のうち、直前のテストの記録で同じ中身を確かめていないもの %d 件（`D9`）"
+                % (commits["total"], unchecked)]
+
     def regressions(self):
         return sum(1 for row in self.data.get("test_failures") or [] if row.get("class") == "regression")
 
@@ -307,8 +339,12 @@ def check_s2(facts, done):
     return UNMET, "作業の終わり・保存時・タスクの後に動く hook（kiroku 以外）が無い", signals
 
 
+def _has_code(facts):
+    return any(name.rsplit(".", 1)[-1] in CODE_EXTENSIONS for name in facts.files if "." in name.rsplit("/", 1)[-1])
+
+
 def check_s3(facts, done):
-    if not any(name.rsplit(".", 1)[-1] in CODE_EXTENSIONS for name in facts.files if "." in name.rsplit("/", 1)[-1]):
+    if not _has_code(facts):
         return NOT_APPLICABLE, "プログラムのコードが無い", []
     lint = facts.sensors.get("lint") or []
     if lint:
@@ -323,7 +359,7 @@ def check_s4(facts, done):
     if precommit:
         return MET, "設定：%s" % _names(precommit), []
     return UNMET, "コミットの前の検査の設定（`.pre-commit-config.yaml`、husky、lefthook、`.git/hooks/pre-commit`）が無い", \
-        facts.signals_for_checks()
+        facts.signals_for_checks() + facts.commit_signals()
 
 
 def _remotes(root):
@@ -348,6 +384,20 @@ def check_s5(facts, done):
     if ci:
         return UNMET, "CI の定義（%s）の、コメントを除いた行に、テストの記録設定に当たる行が無い" % _names(ci), []
     return UNMET, "CI の定義が無い", []
+
+
+def check_s6(facts, done):
+    if not _has_code(facts):
+        return NOT_APPLICABLE, "プログラムのコードが無い", []
+    rules = [name for name in REVIEW_FILES if name in facts.files]
+    agents = facts.readonly_agents()
+    found = (["Kiro reviewer の決まり：%s" % _names(rules)] if rules else []) + (
+        ["書き込みの道具を持たないエージェント定義：%s（見直しに使うかは、読んで決める）" % _names(agents)] if agents else [])
+    if found:
+        return MET, "。".join(found), []
+    return UNKNOWN, ("Kiro reviewer の決まり（`REVIEW.md`、`REVIEW_RULES.yaml`）も、書き込みの道具を持たないエージェント定義も"
+                     "無い。`/review`（決まりのファイルが無くても使える）や PR のレビューで見直しているかは、"
+                     "会話と利用者の答えで判断する"), []
 
 
 def _guards(facts):
@@ -520,7 +570,7 @@ def check_e1(facts, done):
 
 
 CHECKS = {"BP-G1": check_g1, "BP-S1": check_s1, "BP-G2": check_g2, "BP-S2": check_s2, "BP-S3": check_s3,
-          "BP-S4": check_s4, "BP-S5": check_s5, "BP-P1": check_p1, "BP-P2": check_p2, "BP-P3": check_p3,
+          "BP-S4": check_s4, "BP-S5": check_s5, "BP-S6": check_s6, "BP-P1": check_p1, "BP-P2": check_p2, "BP-P3": check_p3,
           "BP-G3": check_g3, "BP-G4": check_g4, "BP-R1": check_r1, "BP-R2": check_r2, "BP-E1": check_e1}
 
 

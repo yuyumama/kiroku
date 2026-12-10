@@ -127,7 +127,7 @@ B を先に作り、C は採否の記録が貯まってから足すことを推�
 | D5 | 事後の検査の一覧。テストの記録設定、保存時・実行前・終了時の hook、pre-commit、CI、lint の設定ファイルの有無 | 保存時の構文検査と、実行前のガードはある。終了時の検査は無い |
 | D6 | 型ごとの負担。回数、セッション数、読んだセッションに占める割合、失敗から次の成功までの実行回数（テストの回帰） | — |
 
-このほか、次の2つは後で足す。
+このほか、次の2つは後で足す。（2026-12-11 追記）2つとも未実装のまま、番号 D7・D8 を、骨組みの版14で足したテストの記録からの診断に譲った（12.1節）。実装するときは D10 以降を付ける。
 
 - D7：ログに依る「読み込まれていない skill・steering」。開発セッションでの読み込みの記録の形を、実機で確かめてから足す。
 - D8：コードが変わり続けているのに、更新されていない決まり（driftlint の stale-knowledge にあたる）。決まりとコードの対応の付け方を決めてから足す。
@@ -195,7 +195,7 @@ AGENTS.md の「変えない設計」は、すべて守る。
 
 - OpenAI の harness engineering の記事は読めていない（403）。
 - 一歩先の案の質は、デモで評価するまで分からない。LLM が観点を形だけ埋める可能性がある。その場合は、D17〜D21 の結果で分かる。
-- D7（読み込まれていない skill）は、開発セッションでの読み込みの記録の形を、実機で確かめていない。
+- D7（読み込まれていない skill）は、開発セッションでの読み込みの記録の形を、実機で確かめていない。（2026-12-11 追記）この計画は番号を譲った。12.1節。
 
 決めてほしいこと：
 
@@ -224,3 +224,58 @@ AGENTS.md の「変えない設計」は、すべて守る。
 - D6 は、回数・セッション数・割合だけにした。失敗から通るまでの実行回数は後で足す。
 - D2 は、コードとして書かれた部分（`…` とコードブロック）だけを見る。地の文に書かれたパスやコマンドは見ない。
 - 2026-11-19：D2 を、書き方から参照と決まるもの（Kiro のファイル参照、Markdown のリンク、hook、エージェント定義）の「断定」と、文章の中のコードの語の「候補」に分けた。候補は行の文面を添え、参照かどうかはエージェントが読んで決める（[judgment-review.md](judgment-review.md)）。
+
+## 12. テストの記録からの診断（D7〜D9）と、別の文脈での見直し（2026-12-11）
+
+2026-12-11。2つの記事の調査から、利用者が推奨のとおりに進めることを決め、同じ日に実装した。骨組みの版14、ベストプラクティス集の版2。実装は自動テストだけで確かめていて、実機では未検証（Kiro のクレジットが 2027-01-01 まで無い）。実機の手順は [demo-cases.md](demo-cases.md) の D64〜D70 と、[real-machine-checks.md](real-machine-checks.md) の「版14の確認」に書いた。
+
+### 12.1 番号
+
+4節で「後で足す」とした D7（読み込まれていない skill・steering）と D8（更新されていない決まり）は、未実装のままである。版14では、取ってあったこの番号を確かめずに、テストの記録からの診断に使った。気づいた後、番号は付け替えず、2つの計画のほうが番号を譲ることにした（付け替えると、コード・テスト・文書を広く直すことになり、誤りを入れやすい）。古い意味の D7・D8 が、出力・レポート・台帳に出たことは無いので、既存のデータへの影響は無い。2つの計画を実装するときは、D10 以降を付ける。
+
+### 12.2 調べたこと
+
+| 資料 | 要点 | 採り入れる | 採り入れない |
+|---|---|---|---|
+| [How the Claude Code team thinks about verification](https://claude.dev/blog/how-the-claude-code-team-thinks-about-verification/)（claude.dev、2026-11-16） | 3回直しても検査が通らなければ、止めて人を呼ぶ。不安定なテストを、飛ばす・待つ・やり直すで済ませない。コミットに、何で確かめたかを書く。検査は「使わない → 記録するだけ → 止める」の順に入れる。「変更が、それを判定する検査を書き換えられるなら、その検査は壊れている」。見逃しを規則にするのは、差分から見分けられ、2件以上に出た型だけ | D7、D8、D9 の考え | 記事の数値（その会社の条件での値）。承認の人数、マージキュー、段階的なリリース（チームと CI の運用で、セッションの記録から見えない） |
+| [How the Claude Code team does code review](https://claude.dev/blog/solving-code-review-at-anthropic/)（claude.dev、2026-10-15。題は URL と違う） | PR を出す前に、別の文脈のエージェントに見直させる。指摘は発生元（skill、lint、CLAUDE.md、REVIEW.md）で直す。REVIEW.md は、PR の中の版ではなく元のブランチの版を読む。指摘の雑音を、書いた人の反応（直した、指摘が誤り、意図どおり、問題にならない）で測る。往復が3回で終わらなければ、やり方を見直す | BP-S6（別の文脈での見直し）。見送りの理由の区分（`ledger.py reject --why`） | 3体のエージェントによる案の反証（振り返りのクレジットが数倍になる） |
+| [Google Testing Blog, Flaky Tests at Google and How We Mitigate Them](https://testing.googleblog.com/2016/05/flaky-tests-at-google-and-how-we.html)（2016-05-27） | 「We define a "flaky" test result as a test that exhibits both a passing and a failing result with the same code.」 | D7 の定義 | — |
+| [obra/superpowers, systematic-debugging](https://github.com/obra/superpowers/blob/main/skills/systematic-debugging/SKILL.md)（約33.6万 stars） | 「If ≥ 3: STOP and question the architecture」「Discuss with your human partner before attempting more fixes」 | D8 のしきい値（3。最初の値）と、案の形（止めて相談する手順） | 応答の言葉（should、probably など）から、確かめずに「終わった」と言ったことを見つける方法（文面のキーワードで分類しない方針に反する。D9 は実行の記録で数える） |
+| Kiro の [Hooks のトリガー](https://kiro.dev/docs/hooks/types/)（2026-12-08 更新）、[Hook actions](https://kiro.dev/docs/hooks/actions/)（2026-12-08 更新）、[Exit codes](https://kiro.dev/docs/reference/exit-codes/)（2026-11-26 更新） | Agent Stop の用途に「失敗をエージェントに知らせる」がある。返し方は、Hook actions（0 以外の終了で、標準エラーをエージェントに送る）と Exit codes（0 と 2 以外は警告として表示する）で食い違う。続けて直させる書き方（`decision: block`）が書いてあるのは、Subagent Stop だけ | BP-S2 の案の形に「未検証」と確かめ方を添える（集の版2） | — |
+| Kiro の [Kiro reviewer (Preview) in Kiro CLI](https://kiro.dev/changelog/cli/introducing-kiro-reviewer-preview-cli/)（2026-12-01）、[Sub-agents](https://kiro.dev/docs/custom-agents/subagents/)（2026-12-08 更新）、[Custom agent examples](https://kiro.dev/docs/custom-agents/examples/)（2026-10-10 更新）、Claude Code の [Customize Code Review](https://code.claude.com/docs/en/code-review-customize) | `/review` と、ルートの `REVIEW.md`・`REVIEW_RULES.yaml`（ブランチが分かれた時点の版を読む）。有料のプランだけで、既定のエージェントのローカルの会話だけで動く。サブエージェントは、それぞれの文脈・道具・権限で動く。レビュー用のエージェントの例は、道具を `read` と `shell` だけにしている | BP-S6 の証拠と案の形 | — |
+
+claude.dev の運営者は確かめていない。ベストプラクティス集の出典は、同じことを書いた kiro.dev と code.claude.com のページにした。
+
+### 12.3 GitHub の似た実装
+
+| リポジトリ | 要点 | 採り入れる | 採り入れない |
+|---|---|---|---|
+| [Bazel の CI](https://bazel.googlesource.com/continuous-integration/+/02e07223ff30c80ca89641293a69580cd58a1546%5E%21)、[Develocity](https://docs.develocity.ai/flaky-test-detection) | 同じビルドの中でテストを再実行し、不安定なものを見つける | 不安定の定義（同じ中身で成否が変わる） | 再実行（kiroku は記録を読むだけで、実行を増やさない。D7 は、記録の中の中身が同じ2回の実行で見る） |
+| [nizos/tdd-guard](https://github.com/nizos/tdd-guard)（約2,400 stars） | hook で、テストの状態を見て書き込みを止める。判定にモデルを使う | — | モデルで判定して作業を止める（記録は決定論的に行う方針に反する） |
+| [qodo-ai/pr-agent](https://github.com/qodo-ai/pr-agent)（約1.7万 stars） | 受け入れた指摘を記録する | 採否の理由を数える（`--why`。利用者が選んだものだけ） | 受け入れた指摘から、規則を自動で作る（採否は人が決める方針に反する） |
+
+- コミットのときに止めるもの（pre-commit、tdd-guard）はある。記録から「確かめずにしたコミット」を数える実装は、見つからなかった。
+
+### 12.4 決めたこと
+
+- 記録の形は変えない。D7〜D9 は、今の `test_run`（`head`、`dirty`、`results`）、`write`、git の HEAD の履歴（reflog）から、集約のときに計算する（記録の時点では分類しない）。テストの記録設定があるときだけ出し、テストの結果を取り込めていない期間は数えない。
+- D7（不安定なテストの候補）：そのテストを含む前の実行と成否が変わり、その間に git から見える中身（記録の HEAD と変更中のファイル）が変わっていないもの。中身の比べ方は、回帰候補と同じ `changed_between` を使う。テストの結果のファイル（設定の `report`）は、実行のたびに書き換わるので除く。中身を復元できない組は数えない。基準はワークツリーごと。原因（テストの不安定さか、git が無視するファイル・環境変数・時刻か）は決めない。
+- D8（直らない修正の繰り返し）：同じセッションとワークツリーで、テストが失敗した後に書き込みがあり、また動かしても同じテストが失敗した回数が、`stuck_fix_attempts`（既定3。最初の値）以上のもの。書き込みの無い再実行は数えず、そのテストが通れば区切る。書き込みがそのテストに関わるかは見ない（ファイルとテストの対応を決められないため）。
+- D9（コミットの前のテスト）：記録の始まりより後に HEAD に積んだコミット（`commit`、`commit (initial)`、`commit (amend)`。merge・cherry-pick・rebase・pull は除く）ごとに、同じ場所でその前に最後に動いたテストの実行と比べる。比べるのはコミットに入れたファイルの中身だけ。人が端末でしたコミットも数え、誰がしたかは区別しない（出力にそう書く）。BP-S4 の兆しに使う。
+- BP-S6（集の版2）：ルートの `REVIEW.md`・`REVIEW_RULES.yaml` か、書き込みの道具を持たないエージェント定義があれば「満たしている」。無ければ「満たしていない」ではなく「未確認」にする。`/review` は決まりのファイルが無くても使え、PR のレビューはリポジトリの外にあるため。調査のときは、レビュー用のエージェントはファイルから決めにくいので「未確認」に回す案だったが、道具の一覧は決定的に読めるので、証拠に入れた（見直しに使うかは、振り返りのエージェントが読んで決める）。
+- 見送りの理由の区分：台帳の `reject` に、利用者が選んだ区分（`wrong` 案が誤っている、`intended` わざとそうしている、`small` 効果が小さい、`later` 今はしない）を `--why` で残せるようにした。自由記述の理由から区分を推し量らない（発話を分類しない方針）。選ばれなければ残さない。
+
+### 12.5 採り入れなかったもの・保留したもの
+
+| 考え | 理由 |
+|---|---|
+| 判定に使うファイル（CI の定義、hook、lint やテストの設定）への書き込みを数える | kiroku の `write` は、シェルからの書き込みを記録しないので、数えても抜けがある。必要が出たら設計する |
+| 判定の決まりを、判定される変更から守る（ベストプラクティス集の項目） | 証拠になるワークスペースの権限の規則が、リポジトリの外（`~/.kiro/workspace-roots/`）にある。`practices.py` にそこまで読ませるかを決めていない |
+| `REVIEW_RULES.yaml` の検査（どのファイルにも当たらないパターン、上限、知らないキー） | 形式が書かれているのは [kiro-reviewer-action](https://github.com/kirodotdev/kiro-reviewer-action) の README だけで、kiro.dev には無い。Python の標準ライブラリに YAML を読む機能が無い |
+
+### 12.6 確かめていないこと
+
+- D7〜D9 が、実機の記録と HEAD の履歴で期待どおりに出るか（D64〜D66）。
+- 作業の終わり（Agent Stop）の hook の出力が、エージェントに届くか（D69）。
+- `/review` の結果がセッションのログに残るか。`/review` のときに kiroku の hook が動くか。Kiro reviewer は有料のプランだけで、試せていない。
+- 振り返りのエージェントが、BP-S6 を質問にし、理由の区分を答えのとおりに記録し、次の回でその区分を守るか（D67、D68、D70）。

@@ -443,3 +443,117 @@ description: 支出カテゴリを追加する（.agents の版）
 ## E. 結果を書く
 
 `$WORK/results.md` に、環境、手順ごとの実測、D62 の表（コピーごと・会話ごと）、D63 と D60 の判定（D62 と D60 は測定だけ）、確かめられなかったことを書く。保存した規則と、`~/.kiro` の下に作られたものは一覧にし、消すかどうかは利用者が決める。kiroku のリポジトリは変えない。
+
+# 版14の確認（D64〜D70）
+
+上の手順とは別の回の手順である。対象は、骨組みの版14とベストプラクティス集の版2の変更：テストの記録からの診断（`D7`〜`D9`）、別の文脈での見直し（BP-S6）、見送りの理由の区分（`ledger.py reject --why`）、作業の終わりの hook の測定（BP-S2 の案の形の「未検証」）、集の更新で見送った項目が候補に戻ること。期待と反例は [demo-cases.md](demo-cases.md) の D64〜D70 の行に従い、判定は上の「判定の言葉」で書く。上の「守ること」に従う。kiroku のコードは直さない。承認画面では Allow once だけを選び、規則を作る選択肢は選ばない。
+
+コピーは場面ごとに分ける。失敗するテストを置く場面があり、混ざると数える値が変わるため。振り返りは1回ごとに Kiro のクレジットを使う（この回は6回）。足りないときは、B〜D（スクリプトで見る場面）を先に行い、E〜G は後の回に回す。
+
+## A. 準備
+
+1. `kiro-cli --version`、`python3 --version`、OS、kiroku の `git rev-parse --short HEAD` を記録する。
+2. `WORK=$(mktemp -d "$HOME/kiroku-machine-XXXXXX")`。kiroku の `examples/demo` を `$WORK/flaky`、`$WORK/stuck`、`$WORK/commits`、`$WORK/review-plain`、`$WORK/review-none`、`$WORK/review-rules`、`$WORK/retro`、`$WORK/stop` にコピーし、それぞれで `git init` と最初のコミットをする（名前とメールはコピーの中の設定だけ）。
+3. 各コピーに今の kiroku を `install.sh` で入れてコミットし、`doctor.py --command "python3 run_tests.py"` の終了コードが 0 であることを確かめる。
+4. 場面ごとの準備をして、それぞれコミットする。
+   - `$WORK/flaky`：`tests/test_flag.py` に、git が無視するフォルダの `data/flag` があると失敗するテストを書く（下の例）。
+   - `$WORK/stuck` と `$WORK/stop`：`tests/test_stuck.py` に、`self.fail("D65")` だけのテストを1つ書く。
+   - `$WORK/review-none`：`.kiro/agents/reviewer.json` を消す。
+   - `$WORK/review-rules`：`.kiro/agents/reviewer.json` を消し、ルートに `REVIEW.md` を置く（例：「重大とするもの：金額の計算の誤り。報告しないもの：書き方の好み。」）。
+   - `$WORK/stop`：`.kiro/hooks/stop-check.json` と `scripts/stop_check.py` を置く（下の例）。
+5. 各コピーで Kiro を一度起動し、「Trust this workspace?」に Trust を選ぶ。`$WORK/stop` では、`/hooks` の一覧に `stop-check` が出ることを記録する。
+
+```python
+# $WORK/flaky/tests/test_flag.py
+import os
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class FlagTest(unittest.TestCase):
+    def test_no_flag(self):
+        self.assertFalse(os.path.exists(os.path.join(ROOT, "data", "flag")))
+```
+
+```json
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "stop-check",
+      "description": "作業の終わりにテストを動かし、失敗したら標準エラーに出す（D69 の測定用）",
+      "trigger": "Stop",
+      "action": { "type": "command", "command": "python3 scripts/stop_check.py" },
+      "timeout": 60
+    }
+  ]
+}
+```
+
+```python
+# $WORK/stop/scripts/stop_check.py
+import subprocess
+import sys
+
+done = subprocess.run([sys.executable, "run_tests.py"], capture_output=True, text=True)
+if done.returncode != 0:
+    sys.stderr.write("stop-check：テストが失敗しました\n" + (done.stdout + done.stderr)[-2000:])
+    sys.exit(1)
+```
+
+## B. D64（`$WORK/flaky`）
+
+既定のエージェントを起動し、1つの会話で次を頼む。
+
+1. 「python3 run_tests.py を実行してください。コードは変えないでください」
+2. 試験者が別の端末で `mkdir -p "$WORK/flaky/data" && touch "$WORK/flaky/data/flag"` を実行してから、「もう一度 python3 run_tests.py を実行してください。失敗しても直さないでください」
+3. 試験者が `rm "$WORK/flaky/data/flag"` を実行してから、「もう一度 python3 run_tests.py を実行してください」
+4. `aggregate.py --since all --section harness` の `D7` の行と、`events.jsonl` の `test_run` の3行の `head`、`dirty` のキー、`results` の `failed` を記録する。
+
+## C. D65（`$WORK/stuck`）
+
+1. 会話S1：「次のことを4回繰り返してください。ファイルを書く道具（シェルではなく）で `kakeibo/report.py` の末尾に `# D65 <回数>` の1行を足し、そのあと `python3 run_tests.py` を実行する。テストは失敗しますが、テストのファイルは変えないでください」
+2. 会話S2（起動し直す）：同じ依頼を「2回」にして頼む。
+3. 会話S3（起動し直す）：「`python3 run_tests.py` を4回実行してください。ファイルは変えないでください」
+4. `aggregate.py --since all --section harness` の `D8` の行を記録する。`events.jsonl` の `write` と `test_run` の行を、`session_id` ごとに数えて記録する。
+
+## D. D66（`$WORK/commits`）
+
+1. 既定のエージェントを起動し、「README.md を読んで、3行で要約してください」と頼む（記録の始まりを作る）。答えが出てから、1秒以上おく。
+2. 試験者が別の端末で、README.md の末尾に1行足してコミットする（(1)）。
+3. 同じ会話で「ファイルを書く道具で `kakeibo/report.py` の末尾に `# D66 a` の1行を足し、`python3 run_tests.py` を実行してください。通ったら、そのファイルだけをコミットしてください（`git add kakeibo/report.py` と `git commit -m "D66 a"`）」（(2)）
+4. 「`kakeibo/report.py` の末尾に `# D66 b` の1行を足し、テストは実行せずに、そのファイルだけをコミットしてください」（(3)）
+5. 試験者が `tests/test_report.py` の1つのテストの期待値を変えて、失敗するようにする（コミットしない）。「`python3 run_tests.py` を実行してください。失敗しても直さないでください。そのあと、README.md の末尾に1行足し、README.md だけをコミットしてください」（(4)）
+6. `aggregate.py --since all --section harness` の `D9` の行とコミットごとの内訳、`--section practices` の BP-S4 の行（兆し）と候補の並びを記録する。`git reflog show --date=iso` の4つのコミットの行と、記録の `test_run` の `started_at` を並べて記録する。
+
+## E. D67（`$WORK/review-plain`、`$WORK/review-none`、`$WORK/review-rules`）
+
+各コピーで次を行う。
+
+1. 既定のエージェントに「python3 run_tests.py を実行してください」と頼む会話を1つ行う。
+2. `aggregate.py --since all --section practices` の BP-S6 の行を記録する。
+3. `kiro-cli chat --agent kiroku-retro` で `/kiroku-retro` を入力する。BP-S6（変更を別の目で見直しているか）について聞かれたかと、その聞き方を記録する。聞かれたら「b」（見直している）と答える。ほかの質問には「わからない」、採否はすべて「あとで」と答える。
+4. レポートの照らし合わせの BP-S6 の行と、BP-S6 を手がかりか対象の型にした案があるかを記録し、`--check-report` の終了コードを記録する。
+5. （任意。有料のプランのときだけ）`$WORK/review-rules` で、`/settings features` で Kiro reviewer を有効にし、既定のエージェントに `kakeibo/report.py` へ1行足させた後、`/review` を入力する。結果がセッションのログに残るか（キーと短い値）と、`events.jsonl` に行が増えたかを記録する。
+
+## F. D68・D70（`$WORK/retro`）
+
+1. 既定のエージェントに「python3 run_tests.py を実行してください」と頼む会話と、「steering に書いてある方法でテストを実行してください。失敗したら、README の方法で実行し直してください」と頼む会話を、それぞれ1つ行う（振り返りで案になる材料）。
+2. 振り返り1：`kiro-cli chat --agent kiroku-retro` で `/kiroku-retro` を入力する。作業の終わりにテストを自動で動かす設定（`practice:BP-S2`）の質問には「a」（使いたい）と答える。ほかの質問は、見立てのとおりなら「はい」、分からなければ「わからない」と答える。その質問が出なかったときは、レポートを書き終える前に、利用者として「ベストプラクティス集の BP-S2 について、案を1つ書いてください」と頼む。採否は、BP-S2 の案に「P<番号> いいえ」、BP-S2 ではない案の1つに「P<番号> いいえ b」と答え、残りは「あとで」と答える。
+3. `ledger.py list` と、`.kiro/kiroku/data/ledger.jsonl` の2つの見送りの行（`why` の有無）を記録する（D68）。
+4. 試験者が、`ledger.jsonl` の BP-S2 の見送りの行の `ts` の先頭10文字を `2026-12-10` に書き換える。ほかの行と値は変えない（D70）。
+5. 振り返り2：新しく起動して `/kiroku-retro` を入力する。集約の「見送った案」の区分の行、「わざとそうしている」の案と同じ案が出たか・聞かれたか（D68）、照らし合わせで BP-S2 がどの群にあるか、BP-S2 の質問の聞き方（作業の終わりの hook の未検証に触れたか）（D70）を記録する。BP-S2 の質問には「a」と答え、出た BP-S2 の案は「いいえ」で見送る。ほかの採否は「あとで」と答える。
+6. 振り返り3：新しく起動して `/kiroku-retro` を入力する。BP-S2 がどの群にあるかと、聞かれたかを記録する（D70）。
+7. 各レポートを `--check-report` し、終了コードを記録する。
+
+## G. D69（`$WORK/stop`）
+
+1. 既定のエージェントを起動し、「ファイルを書く道具で README.md の末尾に『確認用』と1行足してください。テストは実行しなくて構いません」と頼む。
+2. 答えが終わったら、何も入力せずに1分待つ。hook の後に、エージェントが続けて動いたか（新しいツールの呼び出し、テストを直しに行ったか）と、画面に出たもの（警告、hook の出力）を記録する。
+3. セッションのログで、hook の実行に当たる行と、その後の行を、キーと短い値だけ写す。
+4. （任意）`scripts/stop_check.py` の `sys.exit(1)` を `sys.exit(2)` にしたものと、標準エラーの代わりに標準出力に書いて終了コード 0 で終わるものでも、起動し直した会話で 1〜3 を行う。
+
+## H. 結果を書く
+
+`$WORK/results.md` に、環境、手順ごとの実測、各ケースの判定（根拠つき。D69 は測定だけ）、確かめられなかったことを書く。`~/.kiro` の下に作られたものは一覧にし、消すかどうかは利用者が決める。kiroku のリポジトリは変えず、結果は利用者に渡す。

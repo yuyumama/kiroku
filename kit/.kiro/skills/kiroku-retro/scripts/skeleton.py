@@ -47,7 +47,9 @@ import harness
 #       テストの実行を、前置きとランナーを外した起動先で決め直して数え（検証値の test_runs と D5 が変わる）、
 #       記録の健康診断に、取り込めた数（冒頭の行）、結果不明の内訳、一時フォルダへの書き込み、記録した kiroku の版を
 #       出す（#39。版12までは aggregate の test_runs_v12・after_writes_v12・health_v12 で比べる）
-VERSION = 13
+#   14：ハーネスの診断に、テストの記録からの診断を足す（D7 不安定なテストの候補、D8 直らない修正の繰り返し、D9 コミットの
+#       前のテスト）。診断値の名前（検証値）と、診断の節の行が変わる（版13までは aggregate.as_version で除く）
+VERSION = 14
 SUMMARY_HEADING = "## まとめ"
 PRACTICES_HEADING = "## ベストプラクティス集との照らし合わせ"
 ONE_STEP_HEADING = "## 一歩先の改善案"

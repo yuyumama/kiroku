@@ -13,6 +13,10 @@
   D3  同じ文が、複数のファイルにある
   D5  事後の検査（テスト、hook、pre-commit、CI、lint）の一覧。記録があれば、書き込みの後のテスト実行の数も
   D6  型ごとの負担（回数、セッション数、割合）
+  D7  不安定なテストの候補：同じ中身のまま、前の実行と成否が変わったテスト（版14から。記録と git から）
+  D8  直らない修正の繰り返し：同じセッションで、書き込みの後に動かしても同じテストの失敗が続いたもの（版14から）
+  D9  コミットの前のテスト：コミットごとの、直前のテストの記録（版14から。HEAD の履歴（reflog）と記録から）
+D7〜D9 は、ファイルではなく記録から決まる。集約（aggregate.py）が求め、ここでは行にするだけ。
 
 判定できない参照は数えない。「確かめられない」ものを「壊れている」とは書かない。
 意味（参照か例か、決まりが正しいか）はコードで決めない。コードは、構文と実在だけで決まることを確かめ、
@@ -801,9 +805,13 @@ def burden(data):
 
 
 def keys(found):
-    """レポートの手がかりに書ける、診断値の名前。"""
-    return sorted([row["key"] for row in found["unloaded"]] + [row["key"] for row in found["broken"]]
-                  + [row["key"] for row in found["duplicates"]] + ["D5", "D6"])
+    """レポートの手がかりに書ける、診断値の名前。D7〜D9 は版14から（以前の版の検証値では、集約が除く）。"""
+    names = [row["key"] for row in found["unloaded"]] + [row["key"] for row in found["broken"]] \
+        + [row["key"] for row in found["duplicates"]] + ["D5", "D6"]
+    names += [row["key"] for row in found.get("unstable") or []] + [row["key"] for row in found.get("stuck") or []]
+    if (found.get("commits") or {}).get("total"):
+        names.append("D9")
+    return sorted(names)
 
 
 REPORT_CAP = 12   # レポートの骨組みに載せる、診断値の一覧1つあたりの件数。最初の値で、根拠は薄い
@@ -938,6 +946,61 @@ def uncounted(health):
 
 
 ONE_OFF_KINDS = ("tool:", "timeout:")   # D6 で、1回だけのものを1行にまとめる種類（版11から）
+# D9 の内訳の言葉（集約の COMMIT_KINDS の順）
+COMMIT_LABELS = (("verified", "テストが通り、その時点の中身のままコミットしたもの"),
+                 ("changed", "テストが通った後に変えたファイルを入れたもの"),
+                 ("failed", "直前のテストが通っていなかったもの"),
+                 ("no_test", "直前のテストの記録が無いもの"),
+                 ("unknown", "直前のテストの結果か、その時点の中身が分からないもの"))
+
+
+def test_lines(found, cap=None, health=None):
+    """D7〜D9 の行（版14から）。集約が求めていない（テストの記録設定が無い、以前の版の骨組み）ときは空。
+
+    cap が None（`--section harness`）のときだけ、D9 のコミットごとの内訳を出す。骨組みには入れない。
+    """
+    if found.get("unstable") is None:
+        return []
+    if health and health["tests"]["blind"]:
+        return ["- D7〜D9：この期間はテストの結果を取り込めていないので、数えていない（記録の健康診断）。"]
+    out = []
+    unstable, stuck = found["unstable"], found["stuck"]
+    if unstable:
+        out.append("- 不安定なテストの候補（D7）%d 件：同じ中身（git から見えるファイル）のまま、そのテストを含む前の実行と"
+                   "成否が変わったテスト。原因（テストの不安定さか、git が無視するファイル・環境変数・時刻などの違いか）は"
+                   "見ていない。" % len(unstable))
+        shown, more = _capped(unstable, cap)
+        for row in shown:
+            out.append("  - `%s`：成否の変化 %d 回（失敗へ %d 回、成功へ %d 回）、%d セッション" % (
+                row["key"], row["count"], row["to_fail"], row["to_pass"], row["sessions"]))
+        out += more
+    if stuck:
+        out.append("- 直らない修正の繰り返し（D8）%d 件：同じセッションで、テストの失敗の後に書き込み、また動かしても同じテストが"
+                   "失敗した回数が %d 回以上のもの（設定の stuck_fix_attempts）。書き込みがそのテストに関わるかは見ていない。"
+                   % (len(stuck), found["stuck_min"]))
+        shown, more = _capped(stuck, cap)
+        for row in shown:
+            out.append("  - `%s`：最多 %d 回、%d セッション（うち、記録の中で通らないまま終わったもの %d）" % (
+                row["key"], row["attempts"], row["sessions"], row["unfixed"]))
+        out += more
+    if not (unstable or stuck):
+        out.append("- 不安定なテストの候補（D7）と、直らない修正の繰り返し（D8）は、見つからなかった。")
+    commits = found["commits"]
+    if not commits["total"]:
+        out.append("- コミットの前のテスト（D9）：この期間に、記録の始まりより後のコミットは無い（HEAD の履歴で見る）。")
+        return out
+    counts = commits["counts"]
+    out.append("- `D9`：コミット %d 件の、直前のテストの記録。%s。テストは kiroku が記録したもの（Kiro の中で動いたもの）"
+               "だけを見る。人が端末でしたコミットも数え、誰がしたかは区別していない。" % (
+                   commits["total"], "、".join("%s %d 件" % (label, counts[kind])
+                                              for kind, label in COMMIT_LABELS if counts.get(kind))))
+    if cap is None:
+        labels = dict(COMMIT_LABELS)
+        for row in commits["rows"]:
+            if row["kind"] != "verified":
+                place = "（ワークツリー `%s`）" % row["worktree"] if row.get("worktree") else ""
+                out.append("  - `%s`（%s）%s：%s" % (row["commit"][:12], row["ts"], place, labels[row["kind"]]))
+    return out
 
 
 def lines(found, rows, cap=None, health=None, fold=False):
@@ -1000,6 +1063,7 @@ def lines(found, rows, cap=None, health=None, fold=False):
                 sense["test_configs"], hooks, "、".join("`%s`" % n for n in sense["precommit"]) or "無し", ci,
                 "、".join("`%s`" % n for n in lint) + ("、ほか %d 個" % (len(sense["lint"]) - len(lint)) if more else "")
                 or "無し", written)]
+    out += test_lines(found, cap, health)
     if rows:
         out += ["", "型ごとの負担（`D6`。回数、セッション数、分母に対する割合）："]
         shown = [row for row in rows if not (fold and row["count"] == 1 and row["target"].startswith(ONE_OFF_KINDS))]

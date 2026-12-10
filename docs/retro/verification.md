@@ -2036,3 +2036,36 @@ Kiro CLI 3.8.2（V3）、Ubuntu 22.04.5 LTS、Python 3.10.12。kiroku `e1b2e6f`�
 - D46・D47（モノレポの回から続く）。
 
 既存の導入先への影響は「`--update` だけで済む」（実測。開いたままの会話で更新しても記録は欠けなかった）。
+
+## 2026-12-11：テストの記録からの診断と、別の文脈での見直し（骨組みの版14、集の版2。自動テストのみ。実機は未検証）
+
+ブランチ `claude/fervent-cray-oty9t4` で行った変更。調べたことと決めたことは [proposal-design.md](proposal-design.md) の12節と [best-practices-design.md](best-practices-design.md) の6.7節にある。実機では、[real-machine-checks.md](real-machine-checks.md) の「版14の確認」（D64〜D70）で確かめる。2026-12-11 の時点では、Kiro のクレジットが 2027-01-01 まで無いので、実機では何も確かめていない。
+
+### 変更
+
+- 診断 `D7`（不安定なテストの候補）、`D8`（直らない修正の繰り返し）、`D9`（コミットの前のテスト）を足した。記録の形は変えず、集約のときに、今の `test_run`・`write`・HEAD の履歴（reflog）から計算する。テストの記録設定があるときだけ出す。`D8` の回数は `stuck_fix_attempts`（既定3。最初の値）。骨組みの版14。
+- ベストプラクティス集の版2：BP-S6（変更を、書いた会話とは別の文脈で見直す手段がある）を足した。BP-S2 の案の形に、作業の終わり（Agent Stop）の hook が失敗をエージェントに返すかは未検証と書いた。BP-S4 の兆しに `D9` を足した。
+- 台帳の `reject` に、利用者が選んだ理由の区分（`--why`）を残せるようにした。振り返りの手順8で、a〜d から選べるよう添えて尋ねる。
+- `D7`・`D8` の番号は、2026-11-18 の設計で、未実装の別の診断に取ってあった。確かめずに使ったことに後で気づき、取ってあった計画のほうが番号を譲ることにした（proposal-design.md の12.1節）。
+
+### 調べたこと（2026-12-11）
+
+- [Google Testing Blog](https://testing.googleblog.com/2016/05/flaky-tests-at-google-and-how-we.html)（2016-05-27）の不安定なテストの定義は、ページを直に取得して文を確かめた（要約する取得の道具では、本文が途中で切れて読めなかった）。
+- [obra/superpowers の systematic-debugging](https://github.com/obra/superpowers/blob/main/skills/systematic-debugging/SKILL.md) の「If ≥ 3: STOP and question the architecture」は、ファイルを直に取得して確かめた。
+- Kiro の Hooks のトリガー、Hook actions（2026-12-08 更新）、Exit codes（2026-11-26 更新）、Kiro reviewer の告知（CLI、2026-12-01）、Sub-agents（2026-12-08 更新）、Custom agent examples（2026-10-10 更新）、Claude Code の Customize Code Review を読んだ。Agent Stop の hook の出力の扱いは、Hook actions と Exit codes で書き方がそろっていない。
+
+### 自動テストで確かめたこと
+
+- `tests/test_signals.py`（新規、15件）：`D7`（中身が同じ組だけを数える、テストの結果のファイルを除く、打ち切った記録は数えない）、`D8`（3回で出る、設定で2回にできる、別のセッションに続かない、不正な設定は3に戻る）、`D9`（`no_test`、`verified`、`changed`、`failed`、`pytest && git commit` の1つの呼び出し、merge と記録の前のコミットを数えない）、テストの結果を取り込めていない期間、版14の骨組みと検査、版13（`c3c56b3`）のスクリプトで作ったレポートが検査を通ること、一歩先の案の手がかりに `D7:<テストID>` を書けること。
+- `tests/test_practices.py`：BP-S4 の `D9` の兆し、BP-S6 の状態（決まりのファイル、書き込みの道具を持たないエージェント定義、どちらも無い）、集の版2。
+- `tests/test_review.py`：見送りの理由の区分の記録と表示、以前の見送り（区分なし）の読み方。
+- 全体：`python3 -m unittest discover -s tests` が通る。
+
+### 確かめていないこと
+
+- `D7`〜`D9` が、実機の記録と HEAD の履歴で期待どおりに出るか（D64〜D66）。HEAD の履歴の時刻は秒までなので、記録の始まりと同じ秒のコミットは数えない。この扱いが実機で問題にならないか。
+- 作業の終わり（Agent Stop）の hook の出力が、エージェントに届くか（D69）。
+- `/review` の結果がセッションのログに残るか。`/review` のときに kiroku の hook が動くか。Kiro reviewer は有料のプランだけで、試せていない。
+- 振り返りのエージェントが、`D7`〜`D9` と BP-S6 を手順どおりに扱い、理由の区分を答えのとおりに記録し、次の回でその区分を守るか（D64〜D68、D70）。
+
+既存の導入先への影響は「`--update` だけで済む」。骨組みの版が14になる。`stuck_fix_attempts` は既定値で動き、以前のレポートは作ったときの版の規則で検査し、台帳の以前の見送りは区分なしとして読む。2026-12-11 より前に BP-S2 の案を見送った導入先では、更新の後に一度だけ BP-S2 が候補に戻る（集の項目を更新したときの決まりのとおり）。

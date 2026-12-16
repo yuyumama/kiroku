@@ -63,8 +63,8 @@ import answers  # noqa: E402
 import debug  # noqa: E402
 import practices  # noqa: E402
 import approvals  # noqa: E402
-from record import (count_setting, load_config, load_state, mask, not_run_kind, positive_setting,  # noqa: E402
-                    recording_lock, recording_start, save_state, script_root)
+from record import (count_setting, load_config, load_state, mask, match_glob, not_run_kind,  # noqa: E402
+                    positive_setting, recording_lock, recording_start, save_state, script_root)
 
 RED, REGRESSION, MERGE, OTHER = "red", "regression", "merge", "other"
 LABELS = {RED: "Red 候補", REGRESSION: "回帰候補", MERGE: "マージ中の失敗", OTHER: "その他"}
@@ -90,6 +90,9 @@ GAP_REASONS = {
 SECTIONS = ("plan", "review", "summary", "tests", "tools", "files", "harness", "practices", "approvals", "sessions",
             "facts")
 OUTPUT_CAPS = (12, 6, 3)  # 一覧1つあたりの件数。出力が長すぎるときは、順に小さくする
+# HEAD の履歴（reflog）で、コミットを積んだことを表す種別（git の builtin/commit.c）。merge・cherry-pick・rebase で
+# できたコミットは、ほかのブランチやコミットの中身を取り込んだものなので、D9 では数えない。
+COMMIT_SUBJECTS = ("commit:", "commit (initial):", "commit (amend):")
 VCS_ACTIONS = ("merge", "pull", "rebase", "checkout", "reset", "cherry-pick", "revert",
                "commit (merge)", "am", "switch", "restore")
 
@@ -102,7 +105,10 @@ class Repo:
         self._blob = {}
         self._diff = {}
         self._tree = {}
+        self._parent = {}
         self._moves = None
+        self._rows = None
+        self._commits = None
 
     def git(self, *args, stdin=None):
         try:
@@ -130,6 +136,13 @@ class Repo:
             self._diff[key] = None if out is None else {p for p in out.split("\0") if p}
         return self._diff[key]
 
+    def parent(self, commit):
+        """コミットの最初の親。最初のコミット（親が無い）と、読めないときは None。"""
+        if commit not in self._parent:
+            out = self.git("rev-parse", "--verify", "--quiet", commit + "^")
+            self._parent[commit] = out.strip() if out else None
+        return self._parent[commit]
+
     def tree(self, commit):
         """あるコミットのファイルの一覧。復元できなければ空。"""
         if commit not in self._tree:
@@ -152,20 +165,32 @@ class Repo:
             self._moves = self._head_moves()
         return self._moves
 
+    def _reflog(self):
+        """HEAD の履歴（reflog）の行。(時刻, 種別, 移動後のコミット) の一覧（新しい順）。"""
+        if self._rows is None:
+            out = self.git("reflog", "show", "--date=unix", "--format=%H%x09%gd%x09%gs", "HEAD")
+            rows = []
+            for line in (out or "").splitlines():
+                parts = line.split("\t", 2)
+                found = re.search(r"\{(\d+)\}", parts[1]) if len(parts) == 3 else None
+                if found:
+                    rows.append((int(found.group(1)), parts[2], parts[0]))
+            self._rows = rows
+        return self._rows
+
     def _head_moves(self):
-        out = self.git("reflog", "show", "--date=unix", "--format=%H%x09%gd%x09%gs", "HEAD")
-        if not out:
-            return []
-        rows = []
-        for line in out.splitlines():
-            parts = line.split("\t", 2)
-            found = re.search(r"\{(\d+)\}", parts[1]) if len(parts) == 3 else None
-            if found:
-                rows.append((int(found.group(1)), parts[2], parts[0]))
+        rows = self._reflog()
         moves = []
         for (when, subject, new), (_, _, old) in zip(rows, rows[1:]):
             moves.append((when, subject, old, new))
         return moves
+
+    def commits(self):
+        """HEAD に積んだコミット（git commit。--amend と最初のコミットを含む）。(時刻, コミット) の一覧（古い順）。"""
+        if self._commits is None:
+            self._commits = [(when, new) for when, subject, new in reversed(self._reflog())
+                             if subject.startswith(COMMIT_SUBJECTS)]
+        return self._commits
 
 
 class PlaceRepo(Repo):
@@ -177,7 +202,8 @@ class PlaceRepo(Repo):
 
     def __init__(self, main, place):
         super().__init__(main.root)
-        self._blob, self._diff, self._tree = main._blob, main._diff, main._tree   # 読んだ結果は主と共有する
+        # 読んだ結果は主と共有する
+        self._blob, self._diff, self._tree, self._parent = main._blob, main._diff, main._tree, main._parent
         self.place = place
         self.exists = os.path.isdir(place)
 
@@ -185,6 +211,11 @@ class PlaceRepo(Repo):
         if self._moves is None:
             self._moves = Repo(self.place)._head_moves() if self.exists else []
         return self._moves
+
+    def commits(self):
+        if self._commits is None:
+            self._commits = Repo(self.place).commits() if self.exists else []
+        return self._commits
 
     def current_hashes(self, paths):
         if not self.exists:
@@ -605,6 +636,200 @@ def _classify(repo, runs):
         if is_green(run):
             green, green_index = run, index
     return failures
+
+
+def report_patterns(config):
+    """テストの記録設定の report（テストの結果のファイルの場所）。
+
+    結果のファイルは、テストを動かすたびに書き換わる。git に無視されていないと、記録の dirty に入るので、
+    D7〜D9 で中身を比べるときは外す（外さないと、どの2回の実行も「中身が違う」になる）。
+    """
+    found = []
+    for entry in config.get("tests") or []:
+        report = entry.get("report") if isinstance(entry, dict) else None
+        if isinstance(report, str) and report.strip():
+            report = report.strip().replace("\\", "/")
+            while report.startswith("./"):
+                report = report[2:]
+            found.append(report)
+    return tuple(found)
+
+
+def beside_reports(paths, reports):
+    """テストの結果のファイル（report_patterns）を除いたパス。"""
+    return {p for p in paths if not any(match_glob(p, pattern) for pattern in reports)}
+
+
+def unstable_tests(repo, runs, reports=(), place_repo=None):
+    """D7：不安定なテストの候補。同じ中身のまま、そのテストを含む前の実行と成否が変わったもの（版14から）。
+
+    中身は、記録の HEAD と dirty（git から見えるファイル。git が無視するファイルは入らない）で比べ、テストの結果の
+    ファイルは除く（report_patterns）。中身を復元できない組（dirty が無い、打ち切った、git で読めない）は数えない。
+    基準（前の実行）は、ワークツリーごとに分ける。原因（テストの不安定さか、git が無視するファイル・環境変数・時刻
+    などの違いか）は決めない。同じ実行の中で、同じテストIDが成功と失敗の両方に出たものは、どちらとも決めない。
+    Google Testing Blog（2016）の定義「同じコードで、成功と失敗の両方の結果を示すテスト」による。
+    """
+    groups = collections.OrderedDict()
+    for run in runs:
+        if run.get("results"):
+            groups.setdefault(run.get("worktree"), []).append(run)
+    flips = []
+    for place, group in groups.items():
+        flips += _unstable(place_repo(place) if place_repo else repo, group, reports)
+    return sorted(flips, key=lambda f: f["_time"])
+
+
+def _unstable(repo, runs, reports):
+    last, cache, flips = {}, {}, []   # last：テストID -> (成否, 実行の番号)
+    for index, run in enumerate(runs):
+        results = run["results"]
+        failing = set(results.get("failed") or []) | set(results.get("error") or [])
+        passing = set(results.get("passed") or [])
+        outcomes = {test_id: "fail" for test_id in failing - passing}
+        outcomes.update({test_id: "pass" for test_id in passing - failing})
+        for test_id, outcome in sorted(outcomes.items()):
+            before = last.get(test_id)
+            last[test_id] = (outcome, index)
+            if before is None or before[0] == outcome:
+                continue
+            if (before[1], index) not in cache:
+                changed = changed_between(repo, runs[before[1]], run)
+                cache[(before[1], index)] = None if changed is None else beside_reports(changed, reports)
+            if cache[(before[1], index)] == set():
+                flips.append({"test_id": test_id, "to": outcome, "ts": run["ts"], "_time": run["_time"],
+                              "session_id": run.get("session_id"), "worktree": run.get("worktree")})
+    return flips
+
+
+def group_unstable(flips):
+    """D7 の候補を、テストごとにまとめる。成否の変化の多い順。"""
+    grouped = collections.OrderedDict()
+    for flip in flips:
+        entry = grouped.setdefault(flip["test_id"], {"key": "D7:" + flip["test_id"], "test_id": flip["test_id"],
+                                                     "count": 0, "to_fail": 0, "to_pass": 0, "sessions": set()})
+        entry["count"] += 1
+        entry["to_fail" if flip["to"] == "fail" else "to_pass"] += 1
+        entry["sessions"].add(flip["session_id"])
+        entry.update(last_ts=flip["ts"], last_session=flip["session_id"])
+    rows = [dict(entry, sessions=len(entry["sessions"])) for entry in grouped.values()]
+    return sorted(rows, key=lambda r: (-r["count"], r["test_id"]))
+
+
+def stuck_fixes(events, threshold):
+    """D8：直らない修正の繰り返し。同じセッションとワークツリーで、テストが失敗した後に書き込みがあり、また動かしても
+    同じテストが失敗した回数（修正の試み）が、threshold 以上になったもの（版14から）。
+
+    試みは、失敗した実行の後に書き込みがあり、次の実行でも失敗したときに1回と数える。書き込みの無いまま動かし直した
+    ものは数えない。そのテストが通れば、そこで区切る（fixed）。書き込みがそのテストに関わるかは見ない。
+    obra/superpowers の systematic-debugging（3回直して駄目なら、止めて設計を疑い、人と話す）による。
+    """
+    writes = collections.Counter()   # (セッション, ワークツリー) -> 書き込みの数
+    open_streaks, closed = {}, []
+    for event in events:
+        kind = event.get("type")
+        place = (event.get("session_id"), event.get("worktree"))
+        if kind == "write":
+            writes[place] += 1
+            continue
+        if kind != "test_run" or not event.get("results"):
+            continue
+        results = event["results"]
+        failing = set(results.get("failed") or []) | set(results.get("error") or [])
+        passing = set(results.get("passed") or []) - failing
+        for test_id in sorted(failing):
+            streak = open_streaks.get(place + (test_id,))
+            if streak is None:
+                open_streaks[place + (test_id,)] = {
+                    "test_id": test_id, "session_id": place[0], "worktree": place[1], "attempts": 0,
+                    "writes": writes[place], "first_ts": event["ts"], "ts": event["ts"], "_time": event["_time"]}
+            elif writes[place] > streak["writes"]:
+                streak.update(attempts=streak["attempts"] + 1, writes=writes[place], ts=event["ts"],
+                              _time=event["_time"])
+        for test_id in sorted(passing):
+            streak = open_streaks.pop(place + (test_id,), None)
+            if streak is not None:
+                closed.append(dict(streak, fixed=True))
+    closed += [dict(streak, fixed=False) for streak in open_streaks.values()]
+    return sorted((s for s in closed if s["attempts"] >= threshold), key=lambda s: s["_time"])
+
+
+def group_stuck(streaks):
+    """D8 の候補を、テストごとにまとめる。試みの多い順。"""
+    grouped = collections.OrderedDict()
+    for streak in streaks:
+        entry = grouped.setdefault(streak["test_id"], {"key": "D8:" + streak["test_id"], "test_id": streak["test_id"],
+                                                       "count": 0, "attempts": 0, "unfixed": 0, "sessions": set()})
+        entry["count"] += 1
+        entry["attempts"] = max(entry["attempts"], streak["attempts"])
+        entry["unfixed"] += 0 if streak["fixed"] else 1
+        entry["sessions"].add(streak["session_id"])
+        entry.update(last_ts=streak["ts"], last_session=streak["session_id"])
+    rows = [dict(entry, sessions=len(entry["sessions"])) for entry in grouped.values()]
+    return sorted(rows, key=lambda r: (-r["attempts"], -r["count"], r["test_id"]))
+
+
+COMMIT_KINDS = ("verified", "changed", "failed", "no_test", "unknown")
+ONE_SECOND = datetime.timedelta(seconds=1)
+
+
+def committed_differs(repo, run, commit, reports):
+    """コミットに入れたファイルの中身が、テストの実行の時点の中身と違うか。比べられなければ None。
+
+    コミットしなかった変更（作業ツリーに残したもの）は見ない。テストの結果のファイルは除く。
+    """
+    if run.get("dirty") is None or run.get("dirty_truncated") or not run.get("head"):
+        return None
+    parent = repo.parent(commit)
+    names = repo.diff_names(parent, commit) if parent else (set(repo.tree(commit)) or None)
+    if names is None:
+        return None
+    return any(repo.blob(commit, path) != file_state(repo, run, path)
+               for path in sorted(beside_reports(names, reports)))
+
+
+def commit_checks(place_repo, runs, places, reports, since, until, start, patterns=()):
+    """D9：コミットの直前のテストの記録（版14から）。
+
+    期間内で、記録の始まり（start）より後に HEAD に積んだコミット（reflog。merge・cherry-pick・rebase は除く）
+    ごとに、同じ場所（主のフォルダかワークツリー）で、コミットの前に最後に動いたテストの実行（結果を取り込めたものと、
+    結果不明の実行。裏で起動したものと、文面だけで一致したものは除く）と比べる。
+      verified  その実行が通り、コミットに入れたファイルの中身が、その実行の時点と同じ
+      changed   その実行は通ったが、その後に変えたファイルをコミットに入れた
+      failed    その実行が通っていなかった（失敗、または終了コードが 0 でない）
+      no_test   記録の始まりからコミットまでに、テストの実行の記録が無い
+      unknown   その実行の結果か、当時の中身が分からない
+    テストは kiroku が記録したもの（Kiro の中で動いたもの）だけを見る。人が端末でしたコミットも数え、誰がしたかは
+    区別しない。消えたワークツリーのコミットは、HEAD の履歴が無いので数えない。
+    """
+    rows = []
+    for place in places:
+        repo = place_repo(place)
+        tested = [run for run in runs if run.get("worktree") == place and run_kind(run, patterns) in ("taken", "run")]
+        for when, commit in repo.commits():
+            moment = datetime.datetime.fromtimestamp(when, datetime.timezone.utc)
+            # 記録の始まりと同じ秒のコミットは、記録の前とみなして数えない（HEAD の履歴の時刻は秒まで。kiroku を入れた
+            # 直後のコミットを、テストの記録が無いものに数えないため）
+            if start is None or moment < start or (since and moment < since) or (until and moment >= until):
+                continue
+            # HEAD の履歴の時刻は秒までなので、同じ秒の中で始まった実行は、コミットの前とみなす
+            # （`pytest && git commit` の1つの呼び出しでは、テストの実行のほうが先に始まる）。
+            before = [run for run in tested if run["_time"] < moment + ONE_SECOND]
+            if not before:
+                kind = "no_test"
+            elif before[-1].get("results") is None:
+                kind = "unknown"
+            elif not is_green(before[-1]):
+                kind = "failed"
+            else:
+                differs = committed_differs(repo, before[-1], commit, reports)
+                kind = "unknown" if differs is None else "changed" if differs else "verified"
+            row = {"commit": commit, "ts": moment.isoformat(), "kind": kind}
+            if place:
+                row["worktree"] = place
+            rows.append(row)
+    rows.sort(key=lambda r: (r["ts"], r.get("worktree") or "", r["commit"]))
+    counts = collections.Counter(row["kind"] for row in rows)
+    return {"total": len(rows), "counts": {kind: counts[kind] for kind in COMMIT_KINDS}, "rows": rows}
 
 
 def mentions(command, path):
@@ -1216,6 +1441,17 @@ def aggregate(root, since=None, until=None, by="week", with_prompts=False,
         # 版13から、前置きやランナーを外した起動先がテストに当たる実行も数える（#39 の2）。
         diagnostics["sensors"]["after_writes"] = after_writes(events, lambda e: counted_run(e, patterns))
         diagnostics["sensors"]["after_writes_v12"] = after_writes(events)   # 版12までのレポートの検査に使う
+        # 版14から、テストの記録からの診断（D7〜D9）。前の実行やコミットの前の実行が期間の外にあっても使うので、
+        # 全期間の記録で求めてから、期間内のものに絞る。
+        reports = report_patterns(load_config(root))
+        threshold = positive_setting(load_config(root), "stuck_fix_attempts")
+        diagnostics["unstable"] = group_unstable(
+            [f for f in unstable_tests(repo, runs, reports, place_repo) if inside(f)])
+        diagnostics["stuck"] = group_stuck([s for s in stuck_fixes(all_events, threshold) if inside(s)])
+        diagnostics["stuck_min"] = threshold
+        places = [None] + sorted({e["worktree"] for e in all_events if isinstance(e.get("worktree"), str)})
+        diagnostics["commits"] = commit_checks(place_repo, runs, places, reports, since, until,
+                                               all_events[0]["_time"] if all_events else None, patterns)
     # 重なった実行の相手（overlap_with。始まった時刻）が、どんな実行だったか。記録の全体から引く（#39 の8）。
     began = {}
     for e in all_events:
@@ -1833,11 +2069,20 @@ def render_review(data, cap=None):
     if data["rejected"]:
         lines += ["", "## 見送った案（%d 件）" % len(data["rejected"]), "",
                   "同じ対象の型への案は、見送りの後に新しい発生がある場合だけ出します。", ""]
+        # 見送りの理由の区分（ledger.py reject --why。利用者が選んだもの）。区分の無い見送りは、分類しない。
+        labels = dict(ledger.WHY)
+        whys = collections.Counter(row.get("why") for row in data["rejected"])
+        if any(whys[key] for key in labels):
+            lines += ["理由の区分（利用者が選んだもの）：%s。" % "、".join(
+                ["%s %d 件" % (labels[key], whys[key]) for key, _ in ledger.WHY if whys[key]]
+                + (["区分なし %d 件" % whys[None]] if whys[None] else [])), ""]
         rejected, more = capped(data["rejected"], cap, "review")
         for row in rejected:
             after = "数えられない" if row["after"] is None else "%d 回" % row["after"]
-            lines.append("- `%s` %s（対象の型 `%s`、見送り %s）：その後の発生 %s。理由：%s" % (
-                row["id"], row["title"], row["target"], row["decided_at"], after, row["reason"] or "記載なし"))
+            lines.append("- `%s` %s（対象の型 `%s`、見送り %s%s）：その後の発生 %s。理由：%s" % (
+                row["id"], row["title"], row["target"], row["decided_at"],
+                "、区分：%s" % labels[row["why"]] if row.get("why") in labels else "", after,
+                row["reason"] or "記載なし"))
             lines += renamed_note(row)
         lines += more
     return lines
@@ -1914,6 +2159,7 @@ def render_session(view):
 
 
 MAX_REPORT_SUFFIX = 9   # 同じ秒に作る骨組みの数の上限（名前の並びを崩さないため、1桁まで）
+TEST_DIAGNOSTICS = ("unstable", "stuck", "stuck_min", "commits")   # 版14で足した診断（D7〜D9）のキー
 
 
 def report_names(moment):
@@ -1953,7 +2199,16 @@ def as_version(data, version):
     同じ版13で、Kiro CLI 3.7.1 からの skill の置き場（.agents/skills/、~/.agents/skills/）を、所在、既存の仕組みの
     一覧、診断（D2、D3）に足した（#42）。所在と一覧の行は added_in で除き、診断は、そのころの範囲で決めたもの
     （broken_v12、duplicates_v12）で比べる。
+    版14で、テストの記録からの診断（D7 不安定なテストの候補、D8 直らない修正の繰り返し、D9 コミットの前のテスト）を
+    足した。診断値の名前（検証値）と骨組みの行に入るので、版13までは除く。
     """
+    if version >= 14:
+        return data
+    found = data.get("diagnostics")
+    if found and any(key in found for key in TEST_DIAGNOSTICS):
+        # 版14で足したテストの記録からの診断（D7〜D9）を除く。検証値（診断値の名前）と骨組みの行に効く。
+        data = dict(data, diagnostics={k: v for k, v in found.items() if k not in TEST_DIAGNOSTICS})
+        data["report_facts"] = reportcheck.facts(data)
     if version >= 13:
         return data
     data = dict(data, tool_failures=data.get("tool_failures_v12", data["tool_failures"]),
